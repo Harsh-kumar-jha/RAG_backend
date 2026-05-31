@@ -1,0 +1,340 @@
+import path from "path";
+import fs from "fs";
+import { DocumentModel, IDocument } from "./document.model";
+import mongoose from "mongoose";
+import { DocumentStatus, DocumentType, UploadDocumentBody } from "./document.interface";
+import { logger } from "../../shared/config";
+import { chunkDocuments, extractTextFromFile } from "../../shared/utils";
+import { embeddingService } from "../embeddings/embedding.service";
+
+// Define Multer File type since it's not directly exported
+interface MulterFile {
+  fieldname: string;
+  originalname: string;
+  encoding: string;
+  mimetype: string;
+  size: number;
+  destination: string;
+  filename: string;
+  path: string;
+  buffer: Buffer;
+}
+
+const formatDocumentError = (error: unknown): string => {
+  if (error instanceof Error) {
+    return error.stack || error.message;
+  }
+
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+};
+
+export class DocumentService {
+  private readonly activeStatuses: DocumentStatus[] = ["uploaded", "processing", "extracting", "chunking", "embedding"];
+
+  private parseMetadata(body: UploadDocumentBody): Record<string, any> {
+    const customMetadata =
+      typeof body.metadata === "string" && body.metadata.trim()
+        ? JSON.parse(body.metadata)
+        : typeof body.metadata === "object" && body.metadata
+          ? body.metadata
+          : {};
+
+    const hsnCodes = body.hsnCodes
+      ? body.hsnCodes.split(",").map((code) => code.trim()).filter(Boolean)
+      : [];
+
+    return {
+      ...customMetadata,
+      sourceOwner: body.sourceOwner,
+      jurisdiction: body.jurisdiction,
+      documentDate: body.documentDate,
+      effectiveFrom: body.effectiveFrom,
+      hsnCodes,
+      confidentiality: body.confidentiality || "confidential",
+      reviewStatus: body.reviewStatus || "pending",
+    };
+  }
+
+  // ─── Upload and kick off indexing ──────────────────────────────────────────
+
+  async uploadDocument(
+    file: MulterFile,
+    body: UploadDocumentBody
+  ): Promise<IDocument> {
+    const tags = body.tags
+      ? body.tags.split(",").map((t) => t.trim()).filter(Boolean)
+      : [];
+    const metadata = this.parseMetadata(body);
+
+    const doc = await DocumentModel.create({
+      name: file.originalname,
+      originalName: file.originalname,
+      filePath: file.path,
+      mimeType: file.mimetype,
+      fileSize: file.size,
+      documentType: body.documentType as DocumentType,
+      tags,
+      description: body.description,
+      sourceOwner: metadata.sourceOwner,
+      jurisdiction: metadata.jurisdiction,
+      documentDate: metadata.documentDate ? new Date(metadata.documentDate) : undefined,
+      effectiveFrom: metadata.effectiveFrom ? new Date(metadata.effectiveFrom) : undefined,
+      hsnCodes: metadata.hsnCodes,
+      confidentiality: metadata.confidentiality,
+      reviewStatus: metadata.reviewStatus,
+      metadata,
+      status: "uploaded",
+    });
+
+    // Kick off async indexing (don't await — respond immediately)
+    this.indexDocument(doc._id.toString()).catch((err) => {
+      logger.error(`Background indexing failed for ${ doc._id }: ${ formatDocumentError(err) }`);
+    });
+
+    return doc;
+  }
+
+  async uploadDocuments(files: MulterFile[], body: UploadDocumentBody): Promise<IDocument[]> {
+    const documents: IDocument[] = [];
+
+    for (const file of files) {
+      documents.push(await this.uploadDocument(file, body));
+    }
+
+    return documents;
+  }
+
+  // ─── Full indexing pipeline ────────────────────────────────────────────────
+
+  async resumePendingIndexing(): Promise<void> {
+    const pendingDocuments = await DocumentModel.find({
+      status: { $in: this.activeStatuses },
+    }).sort({ uploadedAt: 1 });
+
+    if (!pendingDocuments.length) {
+      return;
+    }
+
+    logger.info(`Found ${ pendingDocuments.length } pending document(s) to recover`);
+
+    for (const doc of pendingDocuments) {
+      const documentId = doc._id.toString();
+
+      if (!doc.filePath || !fs.existsSync(doc.filePath)) {
+        await DocumentModel.findByIdAndUpdate(documentId, {
+          status: "failed",
+          errorMessage: `Uploaded file not found on backend disk: ${ doc.filePath || "missing path" }`,
+        });
+        logger.warn(`Marked pending document as failed because file is missing: ${ doc.name } (${ documentId })`);
+        continue;
+      }
+
+      this.indexDocument(documentId).catch((err) => {
+        logger.error(`Recovered indexing failed for ${ documentId }: ${ formatDocumentError(err) }`);
+      });
+    }
+  }
+
+  async indexDocument(documentId: string): Promise<void> {
+    const doc = await DocumentModel.findById(documentId);
+    if (!doc) throw new Error(`Document not found: ${ documentId }`);
+
+    try {
+      await DocumentModel.findByIdAndUpdate(
+        documentId,
+        {
+          $set: { status: "extracting" },
+          $unset: { errorMessage: "" },
+        }
+      );
+
+      logger.info(`Starting indexing for: ${ doc.name } (${ documentId })`);
+
+      // 1. Extract text and chunk
+      const extractedDocuments = await extractTextFromFile(doc.filePath, doc.mimeType);
+      await DocumentModel.findByIdAndUpdate(documentId, { status: "chunking" });
+      const chunks = await chunkDocuments(extractedDocuments);
+
+      if (!chunks.length) {
+        throw new Error("No extractable text chunks were produced from this document");
+      }
+
+      await DocumentModel.findByIdAndUpdate(documentId, {
+        totalChunks: chunks.length,
+      });
+
+      // 2. Embed and store in Qdrant
+      await DocumentModel.findByIdAndUpdate(documentId, { status: "embedding" });
+      const indexed = await embeddingService.indexDocumentChunks(
+        documentId,
+        doc.name,
+        doc.documentType,
+        doc.tags,
+        chunks,
+        async (done: number, total: number) => {
+          // Update status every 100 chunks or on completion to reduce DB writes
+          if (done % 100 === 0 || done === total) {
+            await DocumentModel.findByIdAndUpdate(documentId, {
+              indexedChunks: done,
+            }).catch(err => logger.error("Failed to update indexing progress:", err.message));
+          }
+        }
+      );
+
+      // 3. Mark complete
+      await DocumentModel.findByIdAndUpdate(documentId, {
+        status: "indexed",
+        totalChunks: chunks.length,
+        indexedChunks: indexed,
+        indexedAt: new Date(),
+      });
+
+      logger.info(`Successfully indexed ${ indexed } chunks for: ${ doc.name }`);
+    } catch (error: any) {
+      logger.error(`Indexing failed for ${ documentId }: ${ formatDocumentError(error) }`);
+      await DocumentModel.findByIdAndUpdate(documentId, {
+        status: "failed",
+        errorMessage: error?.message || formatDocumentError(error),
+      }).catch(err => logger.error("Failed to update error status:", err.message));
+    }
+  }
+
+  // ─── Re-index an existing document ─────────────────────────────────────────
+
+  async reIndexDocument(documentId: string): Promise<void> {
+    try {
+      const doc = await DocumentModel.findById(documentId);
+      if (!doc) throw new Error(`Document not found: ${ documentId }`);
+
+      logger.info(`Starting re-index for: ${ doc.name } (${ documentId })`);
+
+      // Delete existing vectors first
+      await embeddingService.deleteDocumentVectors(documentId);
+      logger.debug(`Deleted existing vectors for document: ${ documentId }`);
+
+      // Reset status and re-index
+      await DocumentModel.findByIdAndUpdate(
+        documentId,
+        {
+          $set: {
+            status: "processing",
+            indexedChunks: 0,
+          },
+          $unset: { errorMessage: "" },
+        }
+      );
+
+      await this.indexDocument(documentId);
+
+      logger.info(`Re-indexing completed for: ${ doc.name }`);
+    } catch (error: any) {
+      logger.error(`Re-indexing failed for ${ documentId }: ${ formatDocumentError(error) }`);
+      await DocumentModel.findByIdAndUpdate(documentId, {
+        status: "failed",
+        errorMessage: `Re-index failed: ${ error?.message || formatDocumentError(error) }`,
+      }).catch((err) => logger.error("Failed to update document status:", err.message));
+      throw error;
+    }
+  }
+
+  // ─── List documents ─────────────────────────────────────────────────────────
+
+  async listDocuments(filters: {
+    status?: string;
+    documentType?: string;
+    tags?: string[];
+    search?: string;
+    page?: number;
+    limit?: number;
+  }) {
+    const { page = 1, limit = 20, status, documentType, tags, search } = filters;
+    const query: Record<string, any> = {};
+
+    if (status) query.status = status;
+    if (documentType) query.documentType = documentType;
+    if (tags?.length) query.tags = { $in: tags };
+    if (search) query.name = { $regex: search, $options: "i" };
+
+    const [documents, total] = await Promise.all([
+      DocumentModel.find(query)
+        .sort({ uploadedAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      DocumentModel.countDocuments(query),
+    ]);
+
+    return {
+      documents,
+      pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+    };
+  }
+
+  // ─── Get single document ────────────────────────────────────────────────────
+
+  async getDocument(documentId: string): Promise<IDocument | null> {
+    return DocumentModel.findById(documentId);
+  }
+
+  // ─── Delete document ────────────────────────────────────────────────────────
+
+  async deleteDocument(documentId: string): Promise<void> {
+    const doc = await DocumentModel.findById(documentId);
+    if (!doc) throw new Error("Document not found");
+
+    // Remove vectors from Qdrant
+    await embeddingService.deleteDocumentVectors(documentId);
+
+    // Remove file from disk
+    if (doc.filePath && fs.existsSync(doc.filePath)) {
+      fs.unlinkSync(doc.filePath);
+    }
+
+    await DocumentModel.findByIdAndDelete(documentId);
+    logger.info(`Deleted document: ${ doc.name } (${ documentId })`);
+  }
+
+  async getStats() {
+    const [stats, byType, totals] = await Promise.all([
+      DocumentModel.aggregate([
+        {
+          $group: {
+            _id: "$status",
+            count: { $sum: 1 },
+          },
+        },
+      ]),
+      DocumentModel.aggregate([
+        { $group: { _id: "$documentType", count: { $sum: 1 } } },
+      ]),
+      DocumentModel.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalDocuments: { $sum: 1 },
+            totalSize: { $sum: "$fileSize" },
+            totalChunks: { $sum: "$totalChunks" },
+            indexedChunks: { $sum: "$indexedChunks" },
+            lastIndexedAt: { $max: "$indexedAt" },
+          },
+        },
+      ]),
+    ]);
+
+    return {
+      totalDocuments: totals[0]?.totalDocuments || 0,
+      byStatus: Object.fromEntries(stats.map((s) => [s._id, s.count])),
+      byType: Object.fromEntries(byType.map((s) => [s._id, s.count])),
+      totalSize: totals[0]?.totalSize || 0,
+      totalChunks: totals[0]?.totalChunks || 0,
+      indexedChunks: totals[0]?.indexedChunks || 0,
+      lastIndexedAt: totals[0]?.lastIndexedAt,
+    };
+  }
+}
+
+export const documentService = new DocumentService();

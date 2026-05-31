@@ -1,0 +1,18 @@
+node_modules
+dist
+uploads
+.pnpm-store
+.git
+.env
+.env.*
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+coverage
+.cache
+.turbo
+.next
+project guide
+frontend-api.service.ts
+api-client.ts
