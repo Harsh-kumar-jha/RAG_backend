@@ -14,6 +14,7 @@ export const UploadDocumentSchema = z.object({
   documentType: DocumentTypeEnum,
   tags: z.string().optional(),
   description: z.string().optional(),
+  previousVersionId: z.string().optional(),
   sourceOwner: z.string().optional(),
   jurisdiction: z.string().optional(),
   documentDate: z.string().optional(),
@@ -21,6 +22,7 @@ export const UploadDocumentSchema = z.object({
   hsnCodes: z.string().optional(),
   confidentiality: z.enum(["public", "internal", "confidential", "restricted"]).optional(),
   reviewStatus: z.enum(["pending", "approved", "rejected", "needs-review"]).optional(),
+  trustScore: z.string().optional(),
   metadata: z.string().optional(),
 });
 

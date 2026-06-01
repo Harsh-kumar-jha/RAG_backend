@@ -5,7 +5,7 @@
 import { Router } from "express";
 import { confidenceAnalyticsController } from "./confidence-analytics.controller";
 
-const router = Router();
+const router: Router = Router();
 
 /**
  * @route GET /confidence/metrics

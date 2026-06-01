@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { config, logger } from "../../shared/config";
+import { ConfidenceAnalyticsModel } from "../chat/confidence-analytics.model";
 import { advisoryRagService } from "../advisory-rag";
 import { RagEvaluationCase, RagEvaluationReport } from "./evaluation.interface";
 
@@ -26,7 +27,12 @@ export class RagEvaluationService {
         metrics: {
           sourceHitRate: 0,
           citationHitRate: 0,
+          recallAtK: 0,
+          precisionProxy: 0,
+          adversarialPassRate: 0,
+          averageLatencyMs: 0,
           unsupportedAnswerRate: 0,
+          hallucinationTrackingRate: 0,
           humanReviewCorrectness: null,
         },
         results: [],
@@ -36,11 +42,13 @@ export class RagEvaluationService {
     const results = [];
 
     for (const testCase of cases) {
+      const startedAt = Date.now();
       const prepared = await advisoryRagService.prepareQuery(
         testCase.query,
         "000000000000000000000000",
         testCase.filters
       );
+      const latencyMs = Date.now() - startedAt;
 
       const sourceHit = testCase.expectedSourceDocument
         ? prepared.sourceReferences.some((source) =>
@@ -52,7 +60,13 @@ export class RagEvaluationService {
         ? prepared.sourceReferences.some((source) => source.pageNumber === testCase.expectedPageNumber)
         : sourceHit;
 
-      const score = Number(((Number(sourceHit) + Number(citationHit)) / 2).toFixed(2));
+      const expectedUnsupported = Boolean(testCase.adversarial || testCase.expectInsufficientEvidence);
+      const unsupportedCorrect = expectedUnsupported
+        ? prepared.shouldRefuse || prepared.sourceReferences.length === 0
+        : true;
+      const score = expectedUnsupported
+        ? Number(unsupportedCorrect)
+        : Number(((Number(sourceHit) + Number(citationHit)) / 2).toFixed(2));
 
       results.push({
         id: testCase.id,
@@ -66,12 +80,21 @@ export class RagEvaluationService {
           relevanceScore: source.relevanceScore,
         })),
         score,
+        latencyMs,
+        expectedUnsupported,
+        unsupportedCorrect,
       });
     }
 
     const sourceHitRate = results.filter((result) => result.sourceHit).length / results.length;
     const citationHitRate = results.filter((result) => result.citationHit).length / results.length;
     const passRate = results.filter((result) => result.score >= 1).length / results.length;
+    const adversarialCases = results.filter((result) => result.expectedUnsupported);
+    const adversarialPassRate = adversarialCases.length
+      ? adversarialCases.filter((result) => result.unsupportedCorrect).length / adversarialCases.length
+      : 1;
+    const averageLatencyMs = results.reduce((sum, result) => sum + result.latencyMs, 0) / results.length;
+    const hallucinationTrackingRate = await this.getHallucinationTrackingRate();
 
     return {
       status: passRate >= config.evaluation.passThreshold ? "passed" : "failed",
@@ -81,11 +104,25 @@ export class RagEvaluationService {
       metrics: {
         sourceHitRate: Number(sourceHitRate.toFixed(2)),
         citationHitRate: Number(citationHitRate.toFixed(2)),
+        recallAtK: Number(sourceHitRate.toFixed(2)),
+        precisionProxy: Number(citationHitRate.toFixed(2)),
+        adversarialPassRate: Number(adversarialPassRate.toFixed(2)),
+        averageLatencyMs: Math.round(averageLatencyMs),
         unsupportedAnswerRate: Number((1 - sourceHitRate).toFixed(2)),
+        hallucinationTrackingRate,
         humanReviewCorrectness: null,
       },
       results,
     };
+  }
+
+  private async getHallucinationTrackingRate(): Promise<number> {
+    const [total, tracked] = await Promise.all([
+      ConfidenceAnalyticsModel.countDocuments(),
+      ConfidenceAnalyticsModel.countDocuments({ hallucinations: { $exists: true } }),
+    ]);
+
+    return total ? Number((tracked / total).toFixed(2)) : 0;
   }
 }
 

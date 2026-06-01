@@ -50,6 +50,27 @@ export const config = {
     chunkOverlap: Number(process.env.CHUNK_OVERLAP) || 200,
   },
 
+  retrieval: {
+    vectorWeight: Number(process.env.HYBRID_VECTOR_WEIGHT) || 0.7,
+    keywordWeight: Number(process.env.HYBRID_KEYWORD_WEIGHT) || 0.3,
+    keywordCandidateLimit: Number(process.env.KEYWORD_CANDIDATE_LIMIT) || 2000,
+    rerankCandidateCount: Number(process.env.RERANK_CANDIDATE_COUNT) || 50,
+    rerankTopK: Number(process.env.RERANK_TOP_K) || 10,
+  },
+
+  cache: {
+    ttlSeconds: Number(process.env.CACHE_TTL_SECONDS) || 900,
+  },
+
+  groq: {
+    apiKey: process.env.GROQ_API_KEY || "",
+    baseUrl: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
+    queryModel: process.env.GROQ_QUERY_MODEL || "llama-3.1-8b-instant",
+    hydeModel: process.env.GROQ_HYDE_MODEL || process.env.GROQ_QUERY_MODEL || "llama-3.1-8b-instant",
+    timeoutMs: Number(process.env.GROQ_TIMEOUT_MS) || 15000,
+    enabled: process.env.GROQ_QUERY_PROCESSING_ENABLED !== "false",
+  },
+
   confidence: {
     enabled: process.env.CONFIDENCE_SCORING_ENABLED === "true",
     thresholds: {
@@ -66,7 +87,7 @@ export const config = {
         minSupportRatio: Number(process.env.CONFIDENCE_GROUNDEDNESS_MIN_SUPPORT_RATIO) || 0.8,
       },
       final: {
-        minConfidence: Number(process.env.CONFIDENCE_FINAL_MIN_SCORE) || 50,
+        minConfidence: Number(process.env.CONFIDENCE_FINAL_MIN_SCORE) || 70,
         weights: {
           retrieval: Number(process.env.CONFIDENCE_WEIGHT_RETRIEVAL) || 0.5,
           reranker: Number(process.env.CONFIDENCE_WEIGHT_RERANKER) || 0.3,

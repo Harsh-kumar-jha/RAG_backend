@@ -82,6 +82,9 @@ export interface ConfidenceScoreInput {
   retrievalScore: number; // 0-100
   rerankerScore: number; // 0-100
   groundednessScore: number; // 0-100
+  freshnessScore?: number; // 0-100
+  trustScore?: number; // 0-100
+  retrievalConsistency?: number; // 0-100
   weights?: {
     retrieval: number; // default 0.5
     reranker: number; // default 0.3
@@ -96,6 +99,9 @@ export interface ConfidenceScoreResult {
     retrieval: number;
     reranker: number;
     groundedness: number;
+    freshness?: number;
+    trust?: number;
+    consistency?: number;
   };
   weights: {
     retrieval: number;
@@ -134,6 +140,13 @@ export interface EnrichedSourceReference {
   score: number; // Reranker score if available
   relevanceScore?: number;
   snippet: string;
+  documentName?: string;
+  pageNumber?: number;
+  version?: number;
+  uploadedAt?: string;
+  documentDate?: string;
+  trustScore?: number;
+  freshnessScore?: number;
 }
 
 export interface ConfidenceAnalyticsRecord {

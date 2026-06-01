@@ -35,6 +35,12 @@ export class EmbeddingService {
     documentType: string,
     tags: string[],
     chunks: ChunkedDocument[],
+    documentMetadata?: {
+      documentDate?: Date;
+      effectiveFrom?: Date;
+      version?: number;
+      trustScore?: number;
+    },
     onProgress?: (indexed: number, total: number) => void
   ): Promise<number> {
     const client = getQdrantClient();
@@ -57,10 +63,12 @@ export class EmbeddingService {
         const embeddings = await this.embedTexts(texts);
 
         const points = batch.map((chunk, idx) => {
+          const chunkId = `${ documentId }:${ chunk.chunkIndex }`;
           const payload: QdrantPayload = {
             documentId,
             documentName,
             documentType: documentType as any,
+            chunkId,
             source: documentName,
             pageNumber: chunk.pageNumber,
             sheetName: chunk.sheetName,
@@ -68,13 +76,17 @@ export class EmbeddingService {
             chunkIndex: chunk.chunkIndex,
             totalChunks: chunk.totalChunks,
             uploadedAt: new Date().toISOString(),
+            documentDate: documentMetadata?.documentDate?.toISOString(),
+            effectiveFrom: documentMetadata?.effectiveFrom?.toISOString(),
+            version: documentMetadata?.version,
+            trustScore: documentMetadata?.trustScore,
             tags,
             metadata: chunk.metadata,
             content: chunk.content,
           };
 
           return {
-            id: toDeterministicUuid(`${ documentId }:${ chunk.chunkIndex }`),
+            id: toDeterministicUuid(chunkId),
             vector: embeddings[idx],
             payload: payload as Record<string, any>,
           };
@@ -247,7 +259,7 @@ export class EmbeddingService {
       .map((r: any) => ({
         ...(r.payload as QdrantPayload),
         vectorId: r.id,
-        chunkId: `${ r.payload?.documentId }:${ r.payload?.chunkIndex }`,
+        chunkId: r.payload?.chunkId || `${ r.payload?.documentId }:${ r.payload?.chunkIndex }`,
         relevanceScore: r.score,
       }));
 

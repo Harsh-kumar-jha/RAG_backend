@@ -14,6 +14,12 @@ export interface RetrievedChunk {
   metadata?: Record<string, any>;
   vectorId?: string;
   chunkId?: string;
+  version?: number;
+  uploadedAt?: string;
+  documentDate?: string;
+  effectiveFrom?: string;
+  trustScore?: number;
+  retrievalDiagnostics?: Record<string, any>;
 }
 
 export interface RetrievedChunkInfo {
@@ -44,6 +50,13 @@ export interface SourceReference {
   rowNumber?: number;
   snippet: string;
   relevanceScore: number;
+  chunkId?: string;
+  version?: number;
+  uploadedAt?: string;
+  documentDate?: string;
+  trustScore?: number;
+  freshnessScore?: number;
+  sourceConfidence?: number;
 }
 
 export interface ChatMessage {

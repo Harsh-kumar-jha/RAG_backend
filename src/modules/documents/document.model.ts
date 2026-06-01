@@ -8,6 +8,11 @@ export interface IDocument extends MongoDocument {
   filePath: string;
   mimeType: string;
   fileSize: number;
+  contentHash: string;
+  documentGroupId: string;
+  version: number;
+  previousVersionId?: mongoose.Types.ObjectId;
+  latestVersionFlag: boolean;
   documentType: DocumentType;
   tags: string[];
   description?: string;
@@ -34,6 +39,11 @@ const DocumentSchema = new Schema<IDocument>(
     filePath: { type: String, required: true },
     mimeType: { type: String, required: true },
     fileSize: { type: Number, required: true },
+    contentHash: { type: String, required: true, unique: true, sparse: true, index: true },
+    documentGroupId: { type: String, required: true, index: true },
+    version: { type: Number, required: true, default: 1, index: true },
+    previousVersionId: { type: Schema.Types.ObjectId, ref: "Document" },
+    latestVersionFlag: { type: Boolean, default: true, index: true },
     documentType: {
       type: String,
       required: true,

@@ -1,11 +1,13 @@
 import path from "path";
 import fs from "fs";
+import { createHash } from "crypto";
 import { DocumentModel, IDocument } from "./document.model";
 import mongoose from "mongoose";
 import { DocumentStatus, DocumentType, UploadDocumentBody } from "./document.interface";
 import { logger } from "../../shared/config";
 import { chunkDocuments, extractTextFromFile } from "../../shared/utils";
 import { embeddingService } from "../embeddings/embedding.service";
+import { cacheService } from "../cache";
 
 // Define Multer File type since it's not directly exported
 interface MulterFile {
@@ -34,6 +36,28 @@ const formatDocumentError = (error: unknown): string => {
 
 export class DocumentService {
   private readonly activeStatuses: DocumentStatus[] = ["uploaded", "processing", "extracting", "chunking", "embedding"];
+  private indexingQueue: Promise<void> = Promise.resolve();
+
+  private calculateFileHash(filePath: string): string {
+    const hash = createHash("sha256");
+    hash.update(fs.readFileSync(filePath));
+    return hash.digest("hex");
+  }
+
+  private removeUploadedFile(filePath: string): void {
+    if (filePath && fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  }
+
+  private enqueueIndexing(documentId: string): void {
+    this.indexingQueue = this.indexingQueue
+      .catch(() => undefined)
+      .then(() => this.indexDocument(documentId))
+      .catch((err) => {
+        logger.error(`Background indexing failed for ${ documentId }: ${ formatDocumentError(err) }`);
+      });
+  }
 
   private parseMetadata(body: UploadDocumentBody): Record<string, any> {
     const customMetadata =
@@ -56,6 +80,7 @@ export class DocumentService {
       hsnCodes,
       confidentiality: body.confidentiality || "confidential",
       reviewStatus: body.reviewStatus || "pending",
+      trustScore: body.trustScore ? Number(body.trustScore) : undefined,
     };
   }
 
@@ -65,10 +90,30 @@ export class DocumentService {
     file: MulterFile,
     body: UploadDocumentBody
   ): Promise<IDocument> {
+    const contentHash = this.calculateFileHash(file.path);
+    const duplicate = await DocumentModel.findOne({ contentHash });
+
+    if (duplicate) {
+      this.removeUploadedFile(file.path);
+      logger.info(`Duplicate upload detected for ${ file.originalname }; returning existing document ${ duplicate._id }`);
+      return duplicate;
+    }
+
     const tags = body.tags
       ? body.tags.split(",").map((t) => t.trim()).filter(Boolean)
       : [];
     const metadata = this.parseMetadata(body);
+    const previousVersion = body.previousVersionId
+      ? await DocumentModel.findById(body.previousVersionId)
+      : null;
+
+    if (body.previousVersionId && !previousVersion) {
+      this.removeUploadedFile(file.path);
+      throw new Error(`Previous version not found: ${ body.previousVersionId }`);
+    }
+
+    const documentGroupId = previousVersion?.documentGroupId || previousVersion?._id.toString() || new mongoose.Types.ObjectId().toString();
+    const version = previousVersion ? previousVersion.version + 1 : 1;
 
     const doc = await DocumentModel.create({
       name: file.originalname,
@@ -76,6 +121,11 @@ export class DocumentService {
       filePath: file.path,
       mimeType: file.mimetype,
       fileSize: file.size,
+      contentHash,
+      documentGroupId,
+      version,
+      previousVersionId: previousVersion?._id,
+      latestVersionFlag: true,
       documentType: body.documentType as DocumentType,
       tags,
       description: body.description,
@@ -86,14 +136,23 @@ export class DocumentService {
       hsnCodes: metadata.hsnCodes,
       confidentiality: metadata.confidentiality,
       reviewStatus: metadata.reviewStatus,
-      metadata,
+      metadata: {
+        ...metadata,
+        normalizedName: file.originalname.trim().toLowerCase(),
+        normalizedMimeType: file.mimetype.toLowerCase(),
+      },
       status: "uploaded",
     });
 
-    // Kick off async indexing (don't await — respond immediately)
-    this.indexDocument(doc._id.toString()).catch((err) => {
-      logger.error(`Background indexing failed for ${ doc._id }: ${ formatDocumentError(err) }`);
-    });
+    // Queue indexing so bulk uploads do not overload Ollama or Qdrant.
+    if (previousVersion) {
+      await DocumentModel.updateMany(
+        { documentGroupId, _id: { $ne: doc._id } },
+        { latestVersionFlag: false }
+      );
+    }
+
+    this.enqueueIndexing(doc._id.toString());
 
     return doc;
   }
@@ -133,9 +192,7 @@ export class DocumentService {
         continue;
       }
 
-      this.indexDocument(documentId).catch((err) => {
-        logger.error(`Recovered indexing failed for ${ documentId }: ${ formatDocumentError(err) }`);
-      });
+      this.enqueueIndexing(documentId);
     }
   }
 
@@ -175,6 +232,12 @@ export class DocumentService {
         doc.documentType,
         doc.tags,
         chunks,
+        {
+          documentDate: doc.documentDate,
+          effectiveFrom: doc.effectiveFrom,
+          version: doc.version,
+          trustScore: Number(doc.metadata?.trustScore || 0.8),
+        },
         async (done: number, total: number) => {
           // Update status every 100 chunks or on completion to reduce DB writes
           if (done % 100 === 0 || done === total) {
@@ -192,6 +255,7 @@ export class DocumentService {
         indexedChunks: indexed,
         indexedAt: new Date(),
       });
+      cacheService.deleteByPrefix("retrieval:");
 
       logger.info(`Successfully indexed ${ indexed } chunks for: ${ doc.name }`);
     } catch (error: any) {
@@ -280,6 +344,43 @@ export class DocumentService {
     return DocumentModel.findById(documentId);
   }
 
+  async getVersionHistory(documentId: string): Promise<IDocument[]> {
+    const doc = await DocumentModel.findById(documentId);
+    if (!doc) throw new Error("Document not found");
+
+    return DocumentModel.find({ documentGroupId: doc.documentGroupId || doc._id.toString() })
+      .sort({ version: -1 });
+  }
+
+  async getLatestVersion(documentId: string): Promise<IDocument | null> {
+    const doc = await DocumentModel.findById(documentId);
+    if (!doc) throw new Error("Document not found");
+
+    return DocumentModel.findOne({
+      documentGroupId: doc.documentGroupId || doc._id.toString(),
+      latestVersionFlag: true,
+    });
+  }
+
+  async restoreVersion(documentId: string): Promise<IDocument> {
+    const doc = await DocumentModel.findById(documentId);
+    if (!doc) throw new Error("Document not found");
+
+    await DocumentModel.updateMany(
+      { documentGroupId: doc.documentGroupId || doc._id.toString() },
+      { latestVersionFlag: false }
+    );
+
+    const restored = await DocumentModel.findByIdAndUpdate(
+      documentId,
+      { latestVersionFlag: true },
+      { new: true }
+    );
+
+    if (!restored) throw new Error("Document not found");
+    return restored;
+  }
+
   // ─── Delete document ────────────────────────────────────────────────────────
 
   async deleteDocument(documentId: string): Promise<void> {
@@ -288,6 +389,7 @@ export class DocumentService {
 
     // Remove vectors from Qdrant
     await embeddingService.deleteDocumentVectors(documentId);
+    cacheService.deleteByPrefix("retrieval:");
 
     // Remove file from disk
     if (doc.filePath && fs.existsSync(doc.filePath)) {

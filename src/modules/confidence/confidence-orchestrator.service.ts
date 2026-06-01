@@ -35,6 +35,7 @@ export class ConfidenceOrchestratorService {
     try {
       // Step 1: Retrieval confidence
       const retrievalScore = this.calculateRetrievalConfidence(retrievedChunks);
+      const sourceSignals = this.calculateSourceSignals(retrievedChunks);
       logger.debug(`Retrieval score: ${ retrievalScore.toFixed(1) }`);
 
       // Step 2: Reranking
@@ -55,6 +56,9 @@ export class ConfidenceOrchestratorService {
         retrievalScore,
         rerankerScore,
         groundednessScore: groundednessResult.score,
+        freshnessScore: sourceSignals.freshnessScore,
+        trustScore: sourceSignals.trustScore,
+        retrievalConsistency: sourceSignals.retrievalConsistency,
         weights: config.confidence.thresholds.final.weights,
       });
 
@@ -98,7 +102,7 @@ export class ConfidenceOrchestratorService {
   private calculateRetrievalConfidence(chunks: RetrievedChunk[]): number {
     if (chunks.length === 0) return 0;
 
-    const scores = chunks.map((c) => c.relevanceScore || c.vectorId ? 0.75 : 0);
+    const scores = chunks.map((c) => Math.max(0, Math.min(1, c.relevanceScore || 0)));
     const result = retrievalConfidenceService.calculateConfidence({
       chunkScores: scores,
       threshold: config.confidence.thresholds.retrieval.minSimilarity,
@@ -106,6 +110,37 @@ export class ConfidenceOrchestratorService {
     });
 
     return result.score;
+  }
+
+  private calculateSourceSignals(chunks: RetrievedChunk[]) {
+    if (!chunks.length) {
+      return {
+        freshnessScore: 0,
+        trustScore: 0,
+        retrievalConsistency: 0,
+      };
+    }
+
+    const freshnessScore = chunks.reduce((sum, chunk) => sum + this.freshnessScore(chunk.documentDate || chunk.uploadedAt), 0) / chunks.length;
+    const trustScore = chunks.reduce((sum, chunk) => sum + ((chunk.trustScore ?? 0.8) * 100), 0) / chunks.length;
+    const retrievalConsistency = Number(chunks[0]?.retrievalDiagnostics?.retrievalConsistency || 0);
+
+    return {
+      freshnessScore,
+      trustScore,
+      retrievalConsistency,
+    };
+  }
+
+  private freshnessScore(dateValue?: string): number {
+    if (!dateValue) return 50;
+    const timestamp = new Date(dateValue).getTime();
+    if (Number.isNaN(timestamp)) return 50;
+
+    const ageDays = Math.max(0, (Date.now() - timestamp) / 86400000);
+    if (ageDays <= 365) return 100;
+    if (ageDays >= 3650) return 35;
+    return Math.round(100 - ((ageDays - 365) / 3285) * 65);
   }
 
   /**

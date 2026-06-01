@@ -52,6 +52,9 @@ router.post("/upload", upload.single("file"), documentController.upload.bind(doc
 router.post("/upload/bulk", upload.array("files", 50), documentController.uploadBulk.bind(documentController));
 router.get("/", documentController.list.bind(documentController));
 router.get("/stats", documentController.stats.bind(documentController));
+router.get("/:id/versions", documentController.versions.bind(documentController));
+router.get("/:id/latest", documentController.latestVersion.bind(documentController));
+router.post("/:id/restore", documentController.restoreVersion.bind(documentController));
 router.get("/:id", documentController.getOne.bind(documentController));
 router.post("/:id/reindex", documentController.reIndex.bind(documentController));
 router.delete("/:id", documentController.remove.bind(documentController));

@@ -89,8 +89,10 @@ export class ConfidenceAnalyticsController {
     try {
       const { messageId } = req.params;
       const { rating, feedback } = req.body;
+      const parsedRating = Number(rating);
+      const safeMessageId = Array.isArray(messageId) ? messageId[0] : messageId;
 
-      if (!rating || rating < 1 || rating > 5) {
+      if (!safeMessageId || !Number.isInteger(parsedRating) || parsedRating < 1 || parsedRating > 5) {
         res.status(400).json({
           status: false,
           message: "Rating must be between 1 and 5",
@@ -99,8 +101,8 @@ export class ConfidenceAnalyticsController {
       }
 
       await confidenceAnalyticsService.recordUserFeedback(
-        messageId,
-        rating as 1 | 2 | 3 | 4 | 5,
+        safeMessageId,
+        parsedRating as 1 | 2 | 3 | 4 | 5,
         feedback
       );
 

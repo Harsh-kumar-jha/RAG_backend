@@ -19,6 +19,9 @@ export class ConfidenceScoreCalculatorService {
       retrievalScore,
       rerankerScore,
       groundednessScore,
+      freshnessScore = 50,
+      trustScore = 80,
+      retrievalConsistency = 0,
       weights = {
         retrieval: 0.5,
         reranker: 0.3,
@@ -38,8 +41,14 @@ export class ConfidenceScoreCalculatorService {
       rerankerScore * weights.reranker +
       groundednessScore * weights.groundedness;
 
+    const adjustedScore =
+      finalScore * 0.82 +
+      freshnessScore * 0.06 +
+      trustScore * 0.07 +
+      retrievalConsistency * 0.05;
+
     // Clamp to 0-100
-    const clampedScore = Math.min(100, Math.max(0, finalScore));
+    const clampedScore = Math.min(100, Math.max(0, adjustedScore));
 
     // Determine confidence label
     const label = this.getConfidenceLabel(clampedScore);
@@ -58,6 +67,9 @@ export class ConfidenceScoreCalculatorService {
         retrieval: retrievalScore,
         reranker: rerankerScore,
         groundedness: groundednessScore,
+        freshness: freshnessScore,
+        trust: trustScore,
+        consistency: retrievalConsistency,
       },
       weights,
     };

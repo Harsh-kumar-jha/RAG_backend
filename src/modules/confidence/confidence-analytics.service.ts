@@ -5,8 +5,8 @@
 
 import { logger } from "../../shared/config";
 import { ConfidenceAnalyticsModel } from "../chat/confidence-analytics.model";
-import { aggregateScores } from "./confidence.utils";
 import { ConfidenceLabel } from "./confidence.interface";
+import { PipelineStage } from "mongoose";
 
 export interface ConfidenceMetricsRange {
   startDate?: Date;
@@ -123,7 +123,7 @@ export class ConfidenceAnalyticsService {
           highly_confident: distribution.highly_confident,
           confident: distribution.confident,
           partial_confidence: distribution.partial_confidence,
-          low_confidence: distribution.low_confident,
+          low_confidence: distribution.low_confidence,
         },
         averageComponentScores: {
           retrieval: totalRetrieval / records.length,
@@ -209,7 +209,7 @@ export class ConfidenceAnalyticsService {
       const startDate = new Date();
       startDate.setDate(startDate.getDate() - days);
 
-      const pipeline = [
+      const pipeline: PipelineStage[] = [
         {
           $match: {
             createdAt: { $gte: startDate },
@@ -228,7 +228,7 @@ export class ConfidenceAnalyticsService {
           },
         },
         {
-          $sort: { _id: 1 },
+          $sort: { _id: 1 as const },
         },
       ];
 

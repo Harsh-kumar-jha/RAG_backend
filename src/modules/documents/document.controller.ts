@@ -135,6 +135,37 @@ export class DocumentController {
     }
   }
 
+  async versions(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const versions = await documentService.getVersionHistory(req.params.id as string);
+      res.json({ status: true, data: versions });
+    } catch (error: any) {
+      next(error);
+    }
+  }
+
+  async latestVersion(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const latest = await documentService.getLatestVersion(req.params.id as string);
+      res.json({ status: true, data: latest });
+    } catch (error: any) {
+      next(error);
+    }
+  }
+
+  async restoreVersion(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const restored = await documentService.restoreVersion(req.params.id as string);
+      res.json({
+        status: true,
+        message: "Document version restored",
+        data: restored,
+      });
+    } catch (error: any) {
+      next(error);
+    }
+  }
+
   async remove(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       await documentService.deleteDocument(req.params.id as string);

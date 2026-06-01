@@ -35,6 +35,7 @@ export interface DocumentMetadata {
   documentId: string;
   documentName: string;
   documentType: DocumentType;
+  chunkId?: string;
   source: string;
   pageNumber?: number;
   sheetName?: string;
@@ -42,6 +43,10 @@ export interface DocumentMetadata {
   chunkIndex: number;
   totalChunks: number;
   uploadedAt: string;
+  documentDate?: string;
+  effectiveFrom?: string;
+  version?: number;
+  trustScore?: number;
   tags: string[];
   description?: string;
   metadata?: AdvisoryDocumentMetadata;
@@ -55,6 +60,7 @@ export interface UploadDocumentBody {
   documentType: DocumentType;
   tags?: string;
   description?: string;
+  previousVersionId?: string;
   sourceOwner?: string;
   jurisdiction?: string;
   documentDate?: string;
@@ -62,5 +68,6 @@ export interface UploadDocumentBody {
   hsnCodes?: string;
   confidentiality?: ConfidentialityLevel;
   reviewStatus?: ReviewStatus;
+  trustScore?: string;
   metadata?: string | AdvisoryDocumentMetadata;
 }

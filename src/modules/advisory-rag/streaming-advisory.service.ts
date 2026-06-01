@@ -165,7 +165,53 @@ export class StreamingAdvisoryService {
       this.sendSSE(res, "sources", {
         sources: sourceReferences,
         totalFound: sourceReferences.length,
+        diagnostics: prepared.retrievalDiagnostics,
       });
+
+      if (prepared.shouldRefuse) {
+        const advisory: AdvisoryResponse = {
+          shortAnswer: "Insufficient evidence found in uploaded documents.",
+          reasoning: `Retrieval confidence ${ prepared.retrievalConfidence } is below the configured threshold ${ config.confidence.thresholds.final.minConfidence }.`,
+          sourceReferences,
+          alternateViews: [],
+          riskFlags: ["Insufficient retrieved evidence"],
+          confidenceScore: prepared.retrievalConfidence / 100,
+          humanReviewRequired: true,
+          queryType: "general",
+        };
+
+        this.sendSSE(res, "advisory", { advisory });
+        this.sendSSE(res, "confidence", {
+          score: prepared.retrievalConfidence,
+          label: "low_confidence",
+          retrievalScore: prepared.retrievalConfidence,
+          rerankerScore: 0,
+          groundednessScore: 0,
+          sources: sourceReferences,
+          groundedness: {
+            isGrounded: false,
+            hallucinations: [],
+            supportedClaims: [],
+          },
+        });
+
+        await chatMemoryService.persistTurn({
+          sessionId,
+          query,
+          advisory,
+          retrievedChunks: prepared.retrievedChunks.map((chunk) => ({
+            vectorId: chunk.vectorId || "",
+            chunkId: chunk.chunkId || `${ chunk.documentId }:${ chunk.chunkIndex }`,
+            documentId: chunk.documentId,
+            chunkIndex: chunk.chunkIndex,
+          })),
+          isFirstMessage: prepared.isFirstMessage,
+        });
+
+        this.sendSSE(res, "complete", { sessionId, complete: true, refused: true });
+        return;
+      }
+
       heartbeat = setInterval(() => {
         this.sendSSE(res, "status", { message: "waiting_for_model" });
       }, 15000);
@@ -209,6 +255,12 @@ export class StreamingAdvisoryService {
       }
 
       const advisory = advisoryRagService.parseAdvisory(fullContent, sourceReferences);
+      if (advisory.confidenceScore * 100 < config.confidence.thresholds.final.minConfidence) {
+        advisory.shortAnswer = "Insufficient evidence found in uploaded documents.";
+        advisory.reasoning = `Answer confidence ${ Math.round(advisory.confidenceScore * 100) } is below the configured threshold ${ config.confidence.thresholds.final.minConfidence }.`;
+        advisory.humanReviewRequired = true;
+        advisory.riskFlags = Array.from(new Set([...(advisory.riskFlags || []), "Insufficient evidence threshold"]));
+      }
       this.sendSSE(res, "advisory", { advisory });
 
       // Calculate confidence scores if enabled

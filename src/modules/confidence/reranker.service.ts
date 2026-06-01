@@ -182,7 +182,7 @@ Include all chunks in the response.`;
         // Fallback: extract numbers from response
         const matches = responseText.match(/{\s*"index":\s*(\d+),\s*"score":\s*(\d+)\s*}/g);
         if (matches) {
-          scores = matches.map((m) => {
+          scores = matches.map((m: string) => {
             const indexMatch = m.match(/"index":\s*(\d+)/);
             const scoreMatch = m.match(/"score":\s*(\d+)/);
             return {

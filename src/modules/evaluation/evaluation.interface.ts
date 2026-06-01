@@ -5,6 +5,8 @@ export interface RagEvaluationCase {
   expectedSourceDocument?: string;
   expectedPageNumber?: number;
   requiredRiskFlags?: string[];
+  adversarial?: boolean;
+  expectInsufficientEvidence?: boolean;
   filters?: {
     documentTypes?: string[];
     tags?: string[];
@@ -24,6 +26,9 @@ export interface RagEvaluationCaseResult {
     relevanceScore: number;
   }>;
   score: number;
+  latencyMs: number;
+  expectedUnsupported: boolean;
+  unsupportedCorrect: boolean;
 }
 
 export interface RagEvaluationReport {
@@ -34,7 +39,12 @@ export interface RagEvaluationReport {
   metrics: {
     sourceHitRate: number;
     citationHitRate: number;
+    recallAtK: number;
+    precisionProxy: number;
+    adversarialPassRate: number;
+    averageLatencyMs: number;
     unsupportedAnswerRate: number;
+    hallucinationTrackingRate: number;
     humanReviewCorrectness: number | null;
   };
   results: RagEvaluationCaseResult[];

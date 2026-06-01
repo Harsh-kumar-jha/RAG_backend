@@ -1,13 +1,15 @@
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { ChatOllama } from "@langchain/ollama";
 import { config, logger } from "../../shared/config";
-import { embeddingService } from "../embeddings/embedding.service";
 import { AdvisoryResponse, RetrievedChunk, SourceReference } from "../chat/chat.interface";
+import { HybridRetrievalResult, retrievalService } from "../retrieval";
+import { rererankerService } from "../confidence/reranker.service";
+import { hydeService, queryRewriteService } from "../query-processing";
 
 export const ADVISORY_SYSTEM_PROMPT = `You are the final answer formatter for a private RAG system.
 The backend has already converted the user's question into an embedding, searched the vector database, and placed only the matched indexed records in CONTEXT.
 Use CONTEXT as the only source of truth. Do not use outside knowledge, assumptions, memory, or general customs knowledge.
-If CONTEXT does not explicitly support the answer, say exactly: "The indexed documents do not contain this information." Explain what indexed evidence is missing.
+If CONTEXT does not explicitly support the answer, say exactly: "Insufficient evidence found in uploaded documents." Explain what indexed evidence is missing.
 Every factual statement must be traceable to a listed source. Use only sourceReferences from CONTEXT.
 Return compact valid JSON only. No markdown, no prose outside JSON:
 {"shortAnswer":"string","recommendedClassification":"string|null","reasoning":"string","sourceReferences":[{"documentName":"string","documentType":"string","pageNumber":number|null,"snippet":"string","relevanceScore":number}],"alternateViews":["string"],"riskFlags":["string"],"confidenceScore":number,"humanReviewRequired":boolean,"queryType":"classification|compliance|penalty|documentation|general"}`;
@@ -58,49 +60,36 @@ export class AdvisoryRagService {
     sessionId: string,
     filters?: { documentTypes?: string[]; tags?: string[]; documentIds?: string[] }
   ) {
-    const queryEmbedding = await embeddingService.embedQuery(query);
-    if (!queryEmbedding?.length) {
-      throw new Error("Failed to generate query embedding");
-    }
+    const { retrieval, optimizedQuery, queryVariants, hydeDocument } = await this.correctiveRetrieve(query, filters);
 
-    const rawChunks = await embeddingService.searchSimilarChunks(
-      queryEmbedding,
-      config.rag.topK,
-      filters
-    );
-
-    const retrievedChunks: RetrievedChunk[] = rawChunks.map((chunk) => ({
-      documentId: chunk.documentId,
-      documentName: chunk.documentName,
-      documentType: chunk.documentType,
-      content: chunk.content,
-      pageNumber: chunk.pageNumber,
-      sheetName: chunk.sheetName,
-      rowNumber: chunk.rowNumber,
-      chunkIndex: chunk.chunkIndex,
-      relevanceScore: chunk.relevanceScore,
-      tags: chunk.tags,
-      metadata: chunk.metadata,
-      vectorId: chunk.vectorId,
-      chunkId: chunk.chunkId,
-    }));
+    const retrievedChunks = await this.rerankRetrievedChunks(optimizedQuery, retrieval.chunks);
+    retrievedChunks.forEach((chunk) => {
+      chunk.retrievalDiagnostics = retrieval.diagnostics;
+    });
 
     const sourceReferences = this.toSourceReferences(retrievedChunks);
+    const retrievalConfidence = this.computeRetrievalGate(retrievedChunks, retrieval.diagnostics.retrievalConsistency);
+    const shouldRefuse = retrievalConfidence < config.confidence.thresholds.final.minConfidence;
     const contextWindow = Math.min(
       retrievedChunks.length,
-      Math.max(config.rag.llmContextTopK, Math.ceil(config.rag.topK / 2))
+      Math.max(config.rag.llmContextTopK, config.retrieval.rerankTopK)
     );
     const context = this.buildContext(retrievedChunks.slice(0, contextWindow));
     const messages = [
       new SystemMessage(ADVISORY_SYSTEM_PROMPT),
       new HumanMessage(
         `RAG WORKFLOW ALREADY COMPLETED BY BACKEND:\n` +
-        `1. User question was embedded with ${ config.ollama.embeddingModel }.\n` +
-        `2. The embedding was searched against Qdrant collection "${ config.qdrant.collectionName }".\n` +
-        `3. The matched indexed records are below in CONTEXT.\n\n` +
+        `1. User question was rewritten/translated for retrieval when Groq was configured.\n` +
+        `2. Query variants were retrieved with hybrid BM25 + vector search against Qdrant collection "${ config.qdrant.collectionName }".\n` +
+        `3. HyDE retrieval was attempted when Groq produced a hypothetical source passage.\n` +
+        `4. The matched indexed records below were reranked before CONTEXT construction.\n\n` +
+        `ORIGINAL_QUESTION: ${ query }\n` +
+        `OPTIMIZED_RETRIEVAL_QUERY: ${ optimizedQuery }\n` +
+        `QUERY_VARIANTS: ${ queryVariants.join(" | ") }\n` +
+        `HYDE_DOCUMENT_USED: ${ Boolean(hydeDocument) }\n\n` +
         `CONTEXT:\n${ context }\n\n` +
         `QUESTION: ${ query }\n\n` +
-        `Answer only from CONTEXT. If the answer is not explicitly in CONTEXT, say the indexed documents do not contain this information. Return only JSON.`
+        `Answer only from CONTEXT. If the answer is not explicitly in CONTEXT, say Insufficient evidence found in uploaded documents. Return only JSON.`
       ),
     ];
 
@@ -109,7 +98,80 @@ export class AdvisoryRagService {
       sourceReferences,
       messages,
       isFirstMessage: true,
+      shouldRefuse,
+      retrievalConfidence,
+      retrievalDiagnostics: retrieval.diagnostics,
+      optimizedQuery,
+      queryVariants,
+      hydeDocument,
     };
+  }
+
+  private async correctiveRetrieve(
+    query: string,
+    filters?: { documentTypes?: string[]; tags?: string[]; documentIds?: string[] }
+  ): Promise<{
+    retrieval: HybridRetrievalResult;
+    optimizedQuery: string;
+    queryVariants: string[];
+    hydeDocument: string | null;
+  }> {
+    const rewrite = await queryRewriteService.rewrite(query);
+    const optimizedQuery = rewrite.translatedQuery || rewrite.rewrittenQuery || query;
+    const expandedQuery = [optimizedQuery, ...rewrite.expandedTerms].join(" ").trim();
+    const hydeDocument = await hydeService.generate(optimizedQuery);
+    const queryVariants = Array.from(new Set([
+      query,
+      rewrite.rewrittenQuery,
+      rewrite.translatedQuery,
+      expandedQuery,
+      hydeDocument || undefined,
+    ].filter((variant): variant is string => Boolean(variant?.trim()))));
+
+    const retrievals = await Promise.all(
+      queryVariants.map((variant) =>
+        retrievalService.hybridSearch(variant, config.retrieval.rerankCandidateCount, filters)
+      )
+    );
+
+    const mergedChunks = this.mergeRetrievalChunks(retrievals.flatMap((result) => result.chunks));
+    const retrievalConsistency = Math.round(
+      retrievals.reduce((sum, result) => sum + result.diagnostics.retrievalConsistency, 0) / Math.max(retrievals.length, 1)
+    );
+
+    return {
+      retrieval: {
+        chunks: mergedChunks.slice(0, config.retrieval.rerankCandidateCount),
+        diagnostics: {
+          vectorCandidates: retrievals.reduce((sum, result) => sum + result.diagnostics.vectorCandidates, 0),
+          keywordCandidates: retrievals.reduce((sum, result) => sum + result.diagnostics.keywordCandidates, 0),
+          fusedCandidates: mergedChunks.length,
+          retrievalConsistency,
+          cacheHit: retrievals.every((result) => result.diagnostics.cacheHit),
+          queryVariants,
+          rewrittenQuery: optimizedQuery,
+          hydeUsed: Boolean(hydeDocument),
+          correctivePasses: retrievals.length,
+        },
+      },
+      optimizedQuery,
+      queryVariants,
+      hydeDocument,
+    };
+  }
+
+  private mergeRetrievalChunks(chunks: RetrievedChunk[]): RetrievedChunk[] {
+    const byChunk = new Map<string, RetrievedChunk>();
+
+    for (const chunk of chunks) {
+      const key = chunk.chunkId || `${ chunk.documentId }:${ chunk.chunkIndex }`;
+      const existing = byChunk.get(key);
+      if (!existing || chunk.relevanceScore > existing.relevanceScore) {
+        byChunk.set(key, chunk);
+      }
+    }
+
+    return Array.from(byChunk.values()).sort((a, b) => b.relevanceScore - a.relevanceScore);
   }
 
   parseAdvisory(fullContent: string, sourceReferences: SourceReference[]): AdvisoryResponse {
@@ -124,7 +186,7 @@ export class AdvisoryRagService {
       advisory.alternateViews ||= [];
       advisory.riskFlags ||= [];
       if (!sourceReferences.length) {
-        advisory.shortAnswer = "The indexed documents do not contain this information.";
+        advisory.shortAnswer = "Insufficient evidence found in uploaded documents.";
         advisory.reasoning = "No indexed vector records were retrieved for this question.";
         advisory.sourceReferences = [];
         advisory.confidenceScore = 0;
@@ -141,7 +203,7 @@ export class AdvisoryRagService {
     return {
       shortAnswer: sourceReferences.length
         ? "Unable to format a structured advisory from the retrieved indexed documents."
-        : "The indexed documents do not contain this information.",
+        : "Insufficient evidence found in uploaded documents.",
       reasoning: sourceReferences.length
         ? "The model returned malformed JSON. The retrieved indexed sources are attached for human review."
         : "No indexed vector records were retrieved for this question.",
@@ -162,6 +224,13 @@ export class AdvisoryRagService {
       pageNumber: chunk.pageNumber,
       sheetName: chunk.sheetName,
       rowNumber: chunk.rowNumber,
+      chunkId: chunk.chunkId,
+      version: chunk.version,
+      uploadedAt: chunk.uploadedAt,
+      documentDate: chunk.documentDate,
+      trustScore: chunk.trustScore,
+      freshnessScore: this.computeFreshnessScore(chunk.documentDate || chunk.uploadedAt),
+      sourceConfidence: this.computeSourceConfidence(chunk),
       snippet: chunk.content.slice(0, 200) + (chunk.content.length > 200 ? "..." : ""),
       relevanceScore: chunk.relevanceScore,
     }));
@@ -189,7 +258,12 @@ export class AdvisoryRagService {
           `DOCUMENT_ID: ${ chunk.documentId }`,
           `DOCUMENT_NAME: ${ chunk.documentName }`,
           `DOCUMENT_TYPE: ${ chunk.documentType }`,
+          `CHUNK_ID: ${ chunk.chunkId || `${ chunk.documentId }:${ chunk.chunkIndex }` }`,
+          `VERSION: ${ chunk.version || 1 }`,
           `LOCATION: ${ loc || "Not available" }`,
+          `UPLOADED_AT: ${ chunk.uploadedAt || "Not available" }`,
+          `DOCUMENT_DATE: ${ chunk.documentDate || "Not available" }`,
+          `SOURCE_CONFIDENCE: ${ this.computeSourceConfidence(chunk).toFixed(2) }`,
           `VECTOR_SCORE: ${ chunk.relevanceScore.toFixed(3) }`,
           `EXACT_INDEXED_EXCERPT: ${ content }`,
         ].join("\n");
@@ -207,6 +281,74 @@ export class AdvisoryRagService {
     const computed = bestScore * 0.55 + sourceFactor * 0.25 + llmScore * 0.2 - riskPenalty - alternatePenalty;
 
     return Math.max(0, Math.min(0.98, Number(computed.toFixed(2))));
+  }
+
+  private async rerankRetrievedChunks(query: string, chunks: RetrievedChunk[]): Promise<RetrievedChunk[]> {
+    if (!chunks.length) return [];
+
+    const byChunkId = new Map(chunks.map((chunk) => [chunk.chunkId || `${ chunk.documentId }:${ chunk.chunkIndex }`, chunk]));
+    const reranked = await rererankerService.rerank({
+      query,
+      chunks: chunks.map((chunk) => ({
+        content: chunk.content,
+        metadata: {
+          documentId: chunk.documentId,
+          chunkId: chunk.chunkId || `${ chunk.documentId }:${ chunk.chunkIndex }`,
+          vectorId: chunk.vectorId || "",
+          originalScore: chunk.relevanceScore,
+          chunkIndex: chunk.chunkIndex,
+        },
+      })),
+      topK: config.retrieval.rerankTopK,
+    });
+
+    const rerankedChunks: RetrievedChunk[] = [];
+
+    for (const ranked of reranked.rankedChunks) {
+        const original = byChunkId.get(ranked.metadata.chunkId);
+        if (!original) continue;
+
+        rerankedChunks.push({
+          ...original,
+          relevanceScore: ranked.rerankerScore / 100,
+          metadata: {
+            ...original.metadata,
+            originalRetrievalScore: ranked.metadata.originalScore,
+            rerankerScore: ranked.rerankerScore,
+            rerankPosition: ranked.rank,
+          },
+        });
+    }
+
+    return rerankedChunks;
+  }
+
+  private computeRetrievalGate(chunks: RetrievedChunk[], retrievalConsistency: number): number {
+    if (!chunks.length) return 0;
+
+    const averageRetrieval = chunks.reduce((sum, chunk) => sum + Math.min(1, chunk.relevanceScore || 0), 0) / chunks.length;
+    const averageSource = chunks.reduce((sum, chunk) => sum + this.computeSourceConfidence(chunk), 0) / chunks.length;
+    return Math.round((averageRetrieval * 0.55 + averageSource * 0.3 + (retrievalConsistency / 100) * 0.15) * 100);
+  }
+
+  private computeSourceConfidence(chunk: RetrievedChunk): number {
+    const trustScore = typeof chunk.trustScore === "number" ? chunk.trustScore : 0.8;
+    const freshnessScore = this.computeFreshnessScore(chunk.documentDate || chunk.uploadedAt);
+    const retrievalScore = Math.min(1, chunk.relevanceScore || 0);
+
+    return Math.max(0, Math.min(1, trustScore * 0.4 + freshnessScore * 0.25 + retrievalScore * 0.35));
+  }
+
+  private computeFreshnessScore(dateValue?: string): number {
+    if (!dateValue) return 0.5;
+
+    const timestamp = new Date(dateValue).getTime();
+    if (Number.isNaN(timestamp)) return 0.5;
+
+    const ageDays = Math.max(0, (Date.now() - timestamp) / 86400000);
+    if (ageDays <= 365) return 1;
+    if (ageDays >= 3650) return 0.35;
+    return Number((1 - ((ageDays - 365) / 3285) * 0.65).toFixed(2));
   }
 
   private requiresHumanReview(advisory: AdvisoryResponse, sources: SourceReference[]): boolean {
