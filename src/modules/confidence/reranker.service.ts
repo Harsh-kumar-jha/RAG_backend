@@ -4,13 +4,13 @@
  *
  * Supports multiple strategies:
  * 1. Heuristic: Fast, lightweight, similarity + BM25-like scoring
- * 2. Ollama: Uses Ollama LLM for semantic reranking
+ * 2. Groq: Uses Groq LLM for semantic reranking
  * 3. Remote: Calls external reranker service
  */
 
 import axios from "axios";
 import { logger, config } from "../../shared/config";
-import { embeddingService } from "../embeddings/embedding.service";
+import { providerService } from "../ai-providers";
 import {
   RererankerInput,
   RererankerResult,
@@ -44,8 +44,8 @@ export class RererankerService {
     );
 
     switch (strategy) {
-      case "ollama":
-        return this.rerankWithOllama(input);
+      case "groq":
+        return this.rerankWithGroq(input);
       case "remote":
         return this.rerankWithRemote(input);
       case "heuristic":
@@ -65,32 +65,28 @@ export class RererankerService {
     const { query, chunks, topK } = input;
 
     try {
-      // Get query embedding for semantic similarity
-      const queryEmbedding = await embeddingService.embedQuery(query);
-
       // Score each chunk
       const scoredChunks = await Promise.all(
         chunks.map(async (chunk, idx) => {
-          // Semantic similarity using existing embeddings
-          const semanticScore = chunk.metadata.originalScore * 100; // Already from vector search
+          const semanticScore = Math.min(100, Math.max(0, chunk.metadata.originalScore * 100));
 
-          // Term frequency scoring (BM25-like)
           const bm25Score = this.calculateBM25Score(
             query,
             chunk.content
           );
+          const coverageScore = this.calculateQueryCoverage(query, chunk.content) * 100;
+          const exactPhraseBoost = this.hasExactPhrase(query, chunk.content) ? 20 : 0;
 
-          // Position bias: Prefer earlier chunks when scores are close
           const positionBias = Math.max(0, 1 - idx * 0.05);
 
-          // Combine scores with weights
           const combinedScore =
-            semanticScore * 0.5 + // Semantic similarity dominates
-            bm25Score * 0.3 + // Term relevance
-            positionBias * 10; // Position tiebreaker
+            semanticScore * 0.45 +
+            bm25Score * 0.2 +
+            coverageScore * 0.25 +
+            positionBias * 10 +
+            exactPhraseBoost;
 
-          // Normalize to 0-100
-          const normalizedScore = Math.min(100, combinedScore / 1.1);
+          const normalizedScore = Math.min(100, combinedScore);
 
           return {
             ...chunk,
@@ -109,9 +105,10 @@ export class RererankerService {
           rank: idx + 1,
         }));
 
+      const topForScore = ranked.slice(0, 5);
       const avgScore =
-        ranked.length > 0
-          ? ranked.reduce((sum, c) => sum + c.rerankerScore, 0) / ranked.length
+        topForScore.length > 0
+          ? topForScore.reduce((sum, c) => sum + c.rerankerScore, 0) / topForScore.length
           : 0;
 
       logger.debug(
@@ -130,14 +127,14 @@ export class RererankerService {
   }
 
   /**
-   * Rerank using Ollama LLM
+   * Rerank using Groq LLM
    * More accurate but slower than heuristic
    */
-  private async rerankWithOllama(input: RererankerInput): Promise<RererankerResult> {
+  private async rerankWithGroq(input: RererankerInput): Promise<RererankerResult> {
     const { query, chunks, topK } = input;
 
     try {
-      const model = config.confidence.reranker.model || "mistral";
+      const model = config.confidence.reranker.model || config.groq.chatModel;
 
       // Create a prompt for relevance scoring
       const chunksList = chunks
@@ -160,20 +157,11 @@ Respond ONLY with JSON array format (no markdown, no code blocks):
 
 Include all chunks in the response.`;
 
-      const response = await axios.post(
-        `${ config.ollama.baseUrl }/api/generate`,
-        {
-          model,
-          prompt,
-          stream: false,
-          format: "json",
-        },
-        {
-          timeout: config.confidence.reranker.timeout,
-        }
+      const responseText = await providerService.generateJson(
+        model,
+        prompt,
+        config.confidence.reranker.timeout || 30000
       );
-
-      const responseText = response.data.response || "";
       let scores: Array<{ index: number; score: number }> = [];
 
       try {
@@ -193,12 +181,12 @@ Include all chunks in the response.`;
         }
       }
 
-      // Apply Ollama scores and rank
+      // Apply Groq scores and rank
       const scoredChunks = chunks.map((chunk, idx) => {
-        const ollamaScore = scores.find((s) => s.index === idx)?.score || 50;
+        const groqScore = scores.find((s) => s.index === idx)?.score || 50;
         return {
           ...chunk,
-          rerankerScore: Math.min(100, ollamaScore),
+          rerankerScore: Math.min(100, groqScore),
           rank: 0,
         };
       });
@@ -217,7 +205,7 @@ Include all chunks in the response.`;
           : 0;
 
       logger.info(
-        `Ollama reranking complete: kept ${ ranked.length }/${ chunks.length }`
+        `Groq reranking complete: kept ${ ranked.length }/${ chunks.length }`
       );
 
       return {
@@ -225,7 +213,7 @@ Include all chunks in the response.`;
         rerankerScore: Math.min(100, avgScore),
       };
     } catch (error) {
-      logger.error("Error in Ollama reranking:", error);
+      logger.error("Error in Groq reranking:", error);
       // Fallback to heuristic
       return this.rerankWithHeuristic(input);
     }
@@ -319,6 +307,21 @@ Include all chunks in the response.`;
     }
 
     return Math.min(100, score);
+  }
+
+  private calculateQueryCoverage(query: string, text: string): number {
+    const queryTerms = Array.from(new Set(this.tokenize(query.toLowerCase())));
+    if (!queryTerms.length) return 0;
+
+    const textTerms = new Set(this.tokenize(text.toLowerCase()));
+    const covered = queryTerms.filter((term) => textTerms.has(term)).length;
+    return covered / queryTerms.length;
+  }
+
+  private hasExactPhrase(query: string, text: string): boolean {
+    const normalizedQuery = query.toLowerCase().replace(/\s+/g, " ").trim();
+    const normalizedText = text.toLowerCase().replace(/\s+/g, " ").trim();
+    return normalizedQuery.length >= 20 && normalizedText.includes(normalizedQuery);
   }
 
   /**

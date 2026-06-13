@@ -24,7 +24,6 @@ export class GroqQueryService {
             model,
             messages,
             temperature: 0.1,
-            max_tokens: 700,
           },
           {
             timeout: config.groq.timeoutMs,

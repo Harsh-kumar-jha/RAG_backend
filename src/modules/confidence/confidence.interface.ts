@@ -125,6 +125,14 @@ export interface EnrichedAdvisoryResponse {
     hallucinations: HallucinationDetection[];
     supportedClaims: SupportedClaim[];
   };
+  ragas?: {
+    faithfulness: number;
+    answerRelevancy: number;
+    contextPrecision: number;
+    contextRecall: number;
+    finalScore: number;
+    reasoning: string;
+  };
   metadata: {
     processingTimeMs: number;
     chunksRetrieved: number;
@@ -192,7 +200,7 @@ export interface ConfidenceThresholds {
 }
 
 export interface RerankerServiceConfig {
-  type: "heuristic" | "ollama" | "remote";
+  type: "heuristic" | "groq" | "remote";
   model?: string;
   endpoint?: string;
   timeout?: number;

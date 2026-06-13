@@ -42,23 +42,9 @@ services:
     networks:
       - customs_network
 
-  ollama:
-    image: ollama/ollama:latest
-    container_name: customs_ollama
-    restart: unless-stopped
-    ports:
-      - "11434:11434"
-    environment:
-      OLLAMA_HOST: 0.0.0.0:11434
-    volumes:
-      - ollama_data:/root/.ollama
-    networks:
-      - customs_network
-
 volumes:
   mongodb_data:
   qdrant_data:
-  ollama_data:
 
 networks:
   customs_network:

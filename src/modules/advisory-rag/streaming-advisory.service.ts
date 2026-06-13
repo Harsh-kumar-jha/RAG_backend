@@ -1,11 +1,10 @@
 import { BaseMessage } from "@langchain/core/messages";
-import axios from "axios";
 import { Response } from "express";
 import { config, logger } from "../../shared/config";
 import { AdvisoryResponse, SourceReference } from "../chat/chat.interface";
 import { advisoryRagService } from "./advisory-rag.service";
 import { chatMemoryService } from "../chat-memory";
-import { ollamaModelService } from "../ollama";
+import { providerService } from "../ai-providers";
 import { confidenceOrchestratorService } from "../confidence";
 import { ConfidenceAnalyticsModel } from "../chat/confidence-analytics.model";
 
@@ -23,81 +22,13 @@ const extractChunkText = (chunk: unknown): string => {
   return "";
 };
 
-const toText = (content: unknown): string => {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => typeof part === "string" ? part : (part as any)?.text || "")
-      .join("");
-  }
-  return "";
-};
-
-const toOllamaRole = (message: BaseMessage): "system" | "user" | "assistant" => {
-  const type = typeof (message as any)._getType === "function" ? (message as any)._getType() : "";
-  if (type === "system") return "system";
-  if (type === "ai") return "assistant";
-  return "user";
-};
-
-async function* streamNativeOllamaChat(
+async function* streamNativeGroqChat(
   model: string,
   messages: BaseMessage[],
   signal: AbortSignal
 ): AsyncGenerator<string> {
-  const response = await axios.post(
-    `${ config.ollama.baseUrl }/api/chat`,
-    {
-      model,
-      stream: true,
-      format: "json",
-      keep_alive: config.ollama.keepAlive,
-      messages: messages.map((message) => ({
-        role: toOllamaRole(message),
-        content: toText(message.content),
-      })),
-      options: {
-        num_ctx: config.ollama.numCtx,
-        num_predict: config.ollama.numPredict,
-        temperature: 0.2,
-        top_k: 40,
-        top_p: 0.9,
-        repeat_penalty: 1.1,
-      },
-    },
-    {
-      responseType: "stream",
-      timeout: 0,
-      signal,
-    }
-  );
-
-  let buffer = "";
-
-  for await (const data of response.data) {
-    buffer += Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-
-      const payload = JSON.parse(trimmed);
-      const content = payload?.message?.content;
-      if (content) yield content;
-
-      if (payload?.done) {
-        return;
-      }
-    }
-  }
-
-  const trimmed = buffer.trim();
-  if (trimmed) {
-    const payload = JSON.parse(trimmed);
-    const content = payload?.message?.content;
-    if (content) yield content;
+  for await (const content of providerService.streamChat(model, messages, signal)) {
+    yield content;
   }
 }
 
@@ -130,8 +61,8 @@ export class StreamingAdvisoryService {
       timeoutPhase = phase;
       if (streamIdleTimeout) clearTimeout(streamIdleTimeout);
       const timeoutMs = phase === "model_start"
-        ? config.ollama.modelStartTimeoutMs
-        : config.ollama.streamTimeoutMs;
+        ? config.groq.modelStartTimeoutMs
+        : config.groq.streamTimeoutMs;
       streamIdleTimeout = setTimeout(() => {
         abortReason = "timeout";
         abortController.abort();
@@ -171,10 +102,10 @@ export class StreamingAdvisoryService {
       if (prepared.shouldRefuse) {
         const advisory: AdvisoryResponse = {
           shortAnswer: "Insufficient evidence found in uploaded documents.",
-          reasoning: `Retrieval confidence ${ prepared.retrievalConfidence } is below the configured threshold ${ config.confidence.thresholds.final.minConfidence }.`,
+          reasoning: "No indexed vector records were retrieved for this question.",
           sourceReferences,
           alternateViews: [],
-          riskFlags: ["Insufficient retrieved evidence"],
+          riskFlags: ["No indexed source support"],
           confidenceScore: prepared.retrievalConfidence / 100,
           humanReviewRequired: true,
           queryType: "general",
@@ -216,20 +147,19 @@ export class StreamingAdvisoryService {
         this.sendSSE(res, "status", { message: "waiting_for_model" });
       }, 15000);
 
-      const modelName = config.ollama.chatModel;
+      const modelName = config.groq.chatModel;
 
       if (!modelName) {
-        throw new Error("No Ollama chat model configured. Please set OLLAMA_CHAT_MODEL in .env");
+        throw new Error("No Groq chat model configured. Please set GROQ_CHAT_MODEL in .env");
       }
 
       try {
         this.sendSSE(res, "status", { message: "checking_chat_model", model: modelName });
-        await ollamaModelService.ensureModel(modelName);
         this.sendSSE(res, "status", { message: "using_chat_model", model: modelName });
 
         resetStreamIdleTimeout("model_start");
         modelStartedAt = Date.now();
-        const stream = streamNativeOllamaChat(modelName, prepared.messages as BaseMessage[], abortController.signal);
+        const stream = streamNativeGroqChat(modelName, prepared.messages as BaseMessage[], abortController.signal);
 
         for await (const chunk of stream) {
           resetStreamIdleTimeout();
@@ -255,11 +185,14 @@ export class StreamingAdvisoryService {
       }
 
       const advisory = advisoryRagService.parseAdvisory(fullContent, sourceReferences);
-      if (advisory.confidenceScore * 100 < config.confidence.thresholds.final.minConfidence) {
+      if (!sourceReferences.length) {
         advisory.shortAnswer = "Insufficient evidence found in uploaded documents.";
-        advisory.reasoning = `Answer confidence ${ Math.round(advisory.confidenceScore * 100) } is below the configured threshold ${ config.confidence.thresholds.final.minConfidence }.`;
+        advisory.reasoning = "No indexed vector records were retrieved for this question.";
         advisory.humanReviewRequired = true;
-        advisory.riskFlags = Array.from(new Set([...(advisory.riskFlags || []), "Insufficient evidence threshold"]));
+        advisory.riskFlags = Array.from(new Set([...(advisory.riskFlags || []), "No indexed source support"]));
+      } else if (advisory.confidenceScore * 100 < config.confidence.thresholds.final.minConfidence) {
+        advisory.humanReviewRequired = true;
+        advisory.riskFlags = Array.from(new Set([...(advisory.riskFlags || []), "Confidence below 90% review threshold"]));
       }
       this.sendSSE(res, "advisory", { advisory });
 
@@ -335,15 +268,15 @@ export class StreamingAdvisoryService {
       if (aborted) {
         if (abortReason === "timeout") {
           const timeoutMs = timeoutPhase === "model_start"
-            ? config.ollama.modelStartTimeoutMs
-            : config.ollama.streamTimeoutMs;
+            ? config.groq.modelStartTimeoutMs
+            : config.groq.streamTimeoutMs;
           logger.warn(
             `Advisory stream timed out for session ${ sessionId } after ` +
             `${ timeoutMs }ms without model activity during ${ timeoutPhase }`
           );
           this.sendSSE(res, "error", {
             message: timeoutPhase === "model_start"
-              ? "Ollama did not emit the first model token before the startup timeout"
+              ? "Groq did not emit the first model token before the startup timeout"
               : "Model stream timed out before completion",
             phase: timeoutPhase,
           });

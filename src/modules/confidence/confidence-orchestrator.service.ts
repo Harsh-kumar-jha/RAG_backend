@@ -8,6 +8,7 @@ import { retrievalConfidenceService } from "./retrieval-confidence.service";
 import { rererankerService } from "./reranker.service";
 import { groundednessValidatorService } from "./groundedness-validator.service";
 import { confidenceScoreCalculatorService } from "./confidence-calculator.service";
+import { ragasEvaluatorService, RagasEvaluationResult } from "./ragas-evaluator.service";
 import {
   EnrichedAdvisoryResponse,
   ConfidenceLabel,
@@ -51,26 +52,34 @@ export class ConfidenceOrchestratorService {
       );
       logger.debug(`Groundedness score: ${ groundednessResult.score.toFixed(1) }`);
 
-      // Step 4: Calculate final confidence
+      // Step 4: RAGAS-style faithfulness/context scoring
+      const ragasResult = ragasEvaluatorService.evaluate(query, answer, retrievedChunks);
+      logger.debug(`RAGAS-style score: ${ ragasResult.finalScore.toFixed(1) }`);
+
+      // Step 5: Calculate final confidence
       const confidenceResult = confidenceScoreCalculatorService.calculateConfidence({
-        retrievalScore,
-        rerankerScore,
-        groundednessScore: groundednessResult.score,
+        retrievalScore: Math.max(retrievalScore, ragasResult.contextRecall),
+        rerankerScore: Math.max(rerankerScore, ragasResult.contextPrecision),
+        groundednessScore: Math.max(groundednessResult.score, ragasResult.faithfulness),
         freshnessScore: sourceSignals.freshnessScore,
         trustScore: sourceSignals.trustScore,
         retrievalConsistency: sourceSignals.retrievalConsistency,
         weights: config.confidence.thresholds.final.weights,
       });
 
-      // Step 5: Build enriched response
+      const finalConfidence = Math.max(confidenceResult.finalScore, ragasResult.finalScore);
+      const finalLabel = this.getConfidenceLabel(finalConfidence);
+
+      // Step 6: Build enriched response
       const processingTimeMs = Date.now() - startTime;
       const enrichedResponse = this.buildEnrichedResponse(
         answer,
-        confidenceResult.finalScore,
-        confidenceResult.label,
+        finalConfidence,
+        finalLabel,
         retrievalScore,
         rerankerScore,
         groundednessResult.score,
+        ragasResult,
         rerankedChunks.rankedChunks,
         groundednessResult.hallucinations,
         groundednessResult.supportedClaims,
@@ -80,8 +89,8 @@ export class ConfidenceOrchestratorService {
       );
 
       logger.info(
-        `Confidence scoring complete: score=${ confidenceResult.finalScore.toFixed(1) }, ` +
-        `label=${ confidenceResult.label }, ` +
+        `Confidence scoring complete: score=${ finalConfidence.toFixed(1) }, ` +
+        `label=${ finalLabel }, ` +
         `timeMs=${ processingTimeMs }`
       );
 
@@ -198,6 +207,7 @@ export class ConfidenceOrchestratorService {
     retrievalScore: number,
     rerankerScore: number,
     groundednessScore: number,
+    ragasResult: RagasEvaluationResult,
     sources: any[],
     hallucinations: any[],
     supportedClaims: any[],
@@ -225,6 +235,7 @@ export class ConfidenceOrchestratorService {
         hallucinations,
         supportedClaims,
       },
+      ragas: ragasResult,
       metadata: {
         processingTimeMs,
         chunksRetrieved,
@@ -232,6 +243,13 @@ export class ConfidenceOrchestratorService {
         chunksUsed: sources.length,
       },
     };
+  }
+
+  private getConfidenceLabel(score: number): ConfidenceLabel {
+    if (score >= 90) return "highly_confident";
+    if (score >= 75) return "confident";
+    if (score >= 50) return "partial_confidence";
+    return "low_confidence";
   }
 
   /**

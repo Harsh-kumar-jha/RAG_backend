@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { DocumentModel } from "../documents/document.model";
-import { getCollectionStats } from "../../shared/utils";
+import { getCollectionStats, getQdrantHealth, getQdrantMetrics } from "../../shared/utils";
 import { ragEvaluationService } from "../evaluation";
 
 // ─── Service ───────────────────────────────────────────────────────────────────
@@ -96,9 +96,36 @@ router.get("/failed", async (_req: Request, res: Response, next: NextFunction) =
   }
 });
 
+router.get("/qdrant/health", async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await getQdrantHealth();
+    res.status(data.ok ? 200 : 503).json({ status: data.ok, data });
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.get("/qdrant/metrics", async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.json({ status: true, data: getQdrantMetrics() });
+  } catch (e) {
+    next(e);
+  }
+});
+
 router.get("/evaluation", async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const data = await ragEvaluationService.runEvaluation();
+    res.json({ status: true, data });
+  } catch (e) {
+    next(e);
+  }
+});
+
+router.get("/evaluation/runs", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 10));
+    const data = await ragEvaluationService.getRecentRuns(limit);
     res.json({ status: true, data });
   } catch (e) {
     next(e);

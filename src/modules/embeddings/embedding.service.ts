@@ -1,9 +1,9 @@
-import axios from "axios";
 import { createHash } from "crypto";
+import { qdrantVectorRepository } from "../../infrastructure/qdrant";
 import { config, logger } from "../../shared/config";
-import { ChunkedDocument, getQdrantClient } from "../../shared/utils";
+import { ChunkedDocument } from "../../shared/utils";
 import { QdrantPayload } from "../documents";
-import { ollamaModelService } from "../ollama";
+import { providerService } from "../ai-providers";
 
 const toDeterministicUuid = (input: string): string => {
   const hex = createHash("sha256").update(input).digest("hex").slice(0, 32);
@@ -21,6 +21,9 @@ const formatIndexingError = (error: unknown): string => {
     return String(error);
   }
 };
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
 
 export class EmbeddingService {
   private embeddingModelReady = false;
@@ -43,8 +46,7 @@ export class EmbeddingService {
     },
     onProgress?: (indexed: number, total: number) => void
   ): Promise<number> {
-    const client = getQdrantClient();
-    const upsertBatchSize = Math.max(1, config.ollama.indexUpsertBatchSize);
+    const upsertBatchSize = Math.max(1, config.embeddings.indexUpsertBatchSize);
     let indexed = 0;
     let lastProgressUpdate = 0;
 
@@ -59,7 +61,7 @@ export class EmbeddingService {
       const batch = chunks.slice(i, i + upsertBatchSize);
 
       try {
-        const texts = batch.map((c) => c.content);
+        const texts = batch.map((c) => this.prefixPassage(c.content));
         const embeddings = await this.embedTexts(texts);
 
         const points = batch.map((chunk, idx) => {
@@ -92,10 +94,7 @@ export class EmbeddingService {
           };
         });
 
-        await client.upsert(config.qdrant.collectionName, {
-          wait: true,
-          points,
-        });
+        await this.upsertPointsWithRetry(points);
 
         indexed += batch.length;
 
@@ -115,7 +114,7 @@ export class EmbeddingService {
 
   async embedQuery(query: string): Promise<number[]> {
     await this.ensureEmbeddingModel();
-    const embeddings = await this.embedBatch([query]);
+    const embeddings = await this.embedBatch([this.prefixQuery(query)]);
     return embeddings[0];
   }
 
@@ -124,7 +123,7 @@ export class EmbeddingService {
       return;
     }
 
-    await ollamaModelService.ensureModel(config.ollama.embeddingModel);
+    await providerService.warmEmbeddingModel();
     this.embeddingModelReady = true;
   }
 
@@ -144,22 +143,27 @@ export class EmbeddingService {
   }
 
   private async embedTexts(texts: string[]): Promise<number[][]> {
-    const requestBatchSize = Math.max(1, config.ollama.embedBatchSize);
-    const concurrency = Math.max(1, config.ollama.embedConcurrency);
+    const requestBatchSize = Math.max(1, config.embeddings.batchSize);
+    const concurrency = Math.max(1, config.embeddings.concurrency);
+    const uniqueTexts = Array.from(new Set(texts));
+    const textToEmbedding = new Map<string, number[]>();
     const batches: string[][] = [];
 
-    for (let i = 0; i < texts.length; i += requestBatchSize) {
-      batches.push(texts.slice(i, i + requestBatchSize));
+    for (let i = 0; i < uniqueTexts.length; i += requestBatchSize) {
+      batches.push(uniqueTexts.slice(i, i + requestBatchSize));
     }
 
-    const results: number[][][] = new Array(batches.length);
     let nextIndex = 0;
 
     const worker = async () => {
       while (nextIndex < batches.length) {
         const currentIndex = nextIndex;
         nextIndex += 1;
-        results[currentIndex] = await this.embedBatch(batches[currentIndex]);
+        const batch = batches[currentIndex];
+        const embeddings = await this.embedBatch(batch);
+        batch.forEach((text, idx) => {
+          textToEmbedding.set(text, embeddings[idx]);
+        });
       }
     };
 
@@ -167,29 +171,56 @@ export class EmbeddingService {
       Array.from({ length: Math.min(concurrency, batches.length) }, () => worker())
     );
 
-    return results.flat();
+    return texts.map((text) => {
+      const embedding = textToEmbedding.get(text);
+      if (!embedding) throw new Error("Failed to map embedding result back to input text");
+      return embedding;
+    });
+  }
+
+  private async upsertPointsWithRetry(points: Array<{ id: string; vector: number[]; payload: Record<string, any> }>): Promise<void> {
+    const maxAttempts = Math.max(1, config.embeddings.upsertRetries);
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        await qdrantVectorRepository.upsertPoints(points, false);
+        return;
+      } catch (error) {
+        const isLastAttempt = attempt === maxAttempts;
+        if (isLastAttempt) {
+          if (points.length > 1) {
+            const midpoint = Math.ceil(points.length / 2);
+            logger.warn(
+              `Qdrant upsert failed after ${ maxAttempts } attempts for ${ points.length } points; ` +
+              "splitting batch and retrying halves"
+            );
+            await this.upsertPointsWithRetry(points.slice(0, midpoint));
+            await this.upsertPointsWithRetry(points.slice(midpoint));
+            return;
+          }
+
+          throw error;
+        }
+
+        const delayMs = config.embeddings.upsertRetryDelayMs * attempt;
+        logger.warn(
+          `Qdrant upsert failed for ${ points.length } points on attempt ${ attempt }/${ maxAttempts }; ` +
+          `retrying in ${ delayMs }ms: ${ formatIndexingError(error) }`
+        );
+        await sleep(delayMs);
+      }
+    }
   }
 
   private async embedBatch(texts: string[]): Promise<number[][]> {
-    const response = await this.withTimeout(
-      axios.post(
-        `${ config.ollama.baseUrl }/api/embed`,
-        {
-          model: config.ollama.embeddingModel,
-          input: texts,
-          keep_alive: config.ollama.keepAlive,
-        },
-        {
-          timeout: config.ollama.embedTimeoutMs,
-        }
-      ),
-      config.ollama.embedTimeoutMs + 1000,
-      `Embedding request timed out after ${ config.ollama.embedTimeoutMs }ms`
+    const embeddings = await this.withTimeout(
+      providerService.embedTexts(texts, config.embeddings.timeoutMs),
+      config.embeddings.timeoutMs + 1000,
+      `Embedding request timed out after ${ config.embeddings.timeoutMs }ms`
     );
 
-    const embeddings = response.data?.embeddings;
     if (!Array.isArray(embeddings) || embeddings.length !== texts.length) {
-      throw new Error(`Invalid Ollama embedding response for ${ texts.length } input(s)`);
+      throw new Error(`Invalid Hugging Face embedding response for ${ texts.length } input(s)`);
     }
 
     for (const embedding of embeddings) {
@@ -203,6 +234,20 @@ export class EmbeddingService {
     return embeddings;
   }
 
+  private prefixQuery(query: string): string {
+    const trimmed = query.trim();
+    return trimmed.startsWith(config.embeddings.queryPrefix)
+      ? trimmed
+      : `${ config.embeddings.queryPrefix }${ trimmed }`;
+  }
+
+  private prefixPassage(passage: string): string {
+    const trimmed = passage.trim();
+    return trimmed.startsWith(config.embeddings.passagePrefix)
+      ? trimmed
+      : `${ config.embeddings.passagePrefix }${ trimmed }`;
+  }
+
   async searchSimilarChunks(
     queryEmbedding: number[],
     topK: number = config.rag.topK,
@@ -212,8 +257,6 @@ export class EmbeddingService {
       documentIds?: string[];
     }
   ) {
-    const client = getQdrantClient();
-
     const mustConditions: any[] = [];
 
     const documentTypes = this.normalizeFilterValues(filters?.documentTypes);
@@ -241,18 +284,13 @@ export class EmbeddingService {
       });
     }
 
-    const searchParams: any = {
+    const results = await qdrantVectorRepository.searchDense<QdrantPayload>({
       vector: queryEmbedding,
       limit: Math.max(topK * 3, 20),
-      with_payload: true,
-      with_vector: false,
-    };
-
-    if (mustConditions.length > 0) {
-      searchParams.filter = { must: mustConditions };
-    }
-
-    const results = await client.search(config.qdrant.collectionName, searchParams);
+      withPayload: true,
+      withVector: false,
+      ...(mustConditions.length > 0 ? { filter: { must: mustConditions } } : {}),
+    });
 
     const mapped = results
       .filter((r: any) => r.payload?.content)
@@ -277,12 +315,7 @@ export class EmbeddingService {
   }
 
   async deleteDocumentVectors(documentId: string): Promise<void> {
-    const client = getQdrantClient();
-    await client.delete(config.qdrant.collectionName, {
-      filter: {
-        must: [{ key: "documentId", match: { value: documentId } }],
-      },
-    });
+    await qdrantVectorRepository.deleteByDocumentId(documentId);
     logger.info(`Deleted vectors for document: ${ documentId }`);
   }
 }

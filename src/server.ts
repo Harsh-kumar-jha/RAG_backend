@@ -2,7 +2,6 @@ import mongoose from "mongoose";
 import { config, logger } from "./shared/config";
 import { ensureCollection } from "./shared/utils";
 import { documentService } from "./modules/documents";
-import { ollamaModelService } from "./modules/ollama";
 import app from "./app";
 
 const formatError = (error: unknown): string => {
@@ -49,12 +48,8 @@ const bootstrap = async () => {
     const server = app.listen(config.port, () => {
       logger.info(`🚀 Server running on http://localhost:${ config.port }`);
       logger.info(`📝 Environment: ${ config.nodeEnv } (${ config.nodeEnv === "development" ? "VERBOSE logs enabled" : "MINIMAL logs enabled" })`);
-      logger.info(`💬 Chat model: ${ config.ollama.chatModel }`);
-      logger.info(`🧠 Embedding model: ${ config.ollama.embeddingModel }`);
-    });
-
-    ollamaModelService.listModels().catch((error) => {
-      logger.warn(`Ollama model cache warmup skipped: ${ formatError(error) }`);
+      logger.info(`💬 Chat model: ${ config.groq.chatModel }`);
+      logger.info(`🧠 Embedding model: ${ config.embeddings.modelName }`);
     });
 
     if (config.indexing.resumeOnStartup) {

@@ -1,5 +1,4 @@
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
-import { ChatOllama } from "@langchain/ollama";
 import { config, logger } from "../../shared/config";
 import { AdvisoryResponse, RetrievedChunk, SourceReference } from "../chat/chat.interface";
 import { HybridRetrievalResult, retrievalService } from "../retrieval";
@@ -11,7 +10,7 @@ The backend has already converted the user's question into an embedding, searche
 Use CONTEXT as the only source of truth. Do not use outside knowledge, assumptions, memory, or general customs knowledge.
 If CONTEXT does not explicitly support the answer, say exactly: "Insufficient evidence found in uploaded documents." Explain what indexed evidence is missing.
 Every factual statement must be traceable to a listed source. Use only sourceReferences from CONTEXT.
-Return compact valid JSON only. No markdown, no prose outside JSON:
+Return complete valid JSON only. No markdown, no prose outside JSON:
 {"shortAnswer":"string","recommendedClassification":"string|null","reasoning":"string","sourceReferences":[{"documentName":"string","documentType":"string","pageNumber":number|null,"snippet":"string","relevanceScore":number}],"alternateViews":["string"],"riskFlags":["string"],"confidenceScore":number,"humanReviewRequired":boolean,"queryType":"classification|compliance|penalty|documentation|general"}`;
 
 const tryParseJson = (content: string): AdvisoryResponse | null => {
@@ -41,19 +40,6 @@ const tryParseJson = (content: string): AdvisoryResponse | null => {
   return null;
 };
 
-export const createOllamaChat = (model: string) =>
-  new ChatOllama({
-    baseUrl: config.ollama.baseUrl,
-    model,
-    keepAlive: config.ollama.keepAlive,
-    numCtx: config.ollama.numCtx,
-    numPredict: config.ollama.numPredict,
-    temperature: 0.2,
-    topK: 40,
-    topP: 0.9,
-    repeatPenalty: 1.1,
-  });
-
 export class AdvisoryRagService {
   async prepareQuery(
     query: string,
@@ -69,12 +55,9 @@ export class AdvisoryRagService {
 
     const sourceReferences = this.toSourceReferences(retrievedChunks);
     const retrievalConfidence = this.computeRetrievalGate(retrievedChunks, retrieval.diagnostics.retrievalConsistency);
-    const shouldRefuse = retrievalConfidence < config.confidence.thresholds.final.minConfidence;
-    const contextWindow = Math.min(
-      retrievedChunks.length,
-      Math.max(config.rag.llmContextTopK, config.retrieval.rerankTopK)
-    );
-    const context = this.buildContext(retrievedChunks.slice(0, contextWindow));
+    const shouldRefuse = retrievedChunks.length === 0;
+    const contextChunks = this.selectContextChunks(retrievedChunks);
+    const context = this.buildContext(contextChunks);
     const messages = [
       new SystemMessage(ADVISORY_SYSTEM_PROMPT),
       new HumanMessage(
@@ -174,6 +157,26 @@ export class AdvisoryRagService {
     return Array.from(byChunk.values()).sort((a, b) => b.relevanceScore - a.relevanceScore);
   }
 
+  private selectContextChunks(chunks: RetrievedChunk[]): RetrievedChunk[] {
+    const selected: RetrievedChunk[] = [];
+    let usedChars = 0;
+    const maxChunks = Math.max(config.rag.llmContextTopK, config.retrieval.rerankTopK);
+
+    for (const chunk of chunks) {
+      if (selected.length >= maxChunks) break;
+
+      const chunkChars = Math.min(chunk.content.length, config.rag.maxContextCharsPerChunk);
+      if (selected.length > 0 && usedChars + chunkChars > config.rag.maxContextChars) {
+        break;
+      }
+
+      selected.push(chunk);
+      usedChars += chunkChars;
+    }
+
+    return selected.length ? selected : chunks.slice(0, 1);
+  }
+
   parseAdvisory(fullContent: string, sourceReferences: SourceReference[]): AdvisoryResponse {
     let cleanedContent = fullContent.trim();
     const jsonMatch = cleanedContent.match(/\{[\s\S]*\}/);
@@ -182,7 +185,7 @@ export class AdvisoryRagService {
     const parsed = tryParseJson(cleanedContent);
     if (parsed) {
       const advisory = parsed;
-      advisory.sourceReferences = sourceReferences.filter((source) => source.relevanceScore >= 0.5);
+      advisory.sourceReferences = sourceReferences;
       advisory.alternateViews ||= [];
       advisory.riskFlags ||= [];
       if (!sourceReferences.length) {

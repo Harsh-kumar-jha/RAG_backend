@@ -250,14 +250,14 @@ export const ENVIRONMENT_VARIABLES = {
   // Reranker configuration
   CONFIDENCE_RERANKER_MIN_SCORE: "0.65",
   CONFIDENCE_RERANKER_TOP_K: "3",
-  RERANKER_TYPE: "heuristic", // 'heuristic', 'ollama', 'remote'
+  RERANKER_TYPE: "heuristic", // 'heuristic', 'groq', 'remote'
   RERANKER_TIMEOUT_MS: "30000",
   RERANKER_RETRIES: "2",
 
   // Groundedness validation
   CONFIDENCE_GROUNDEDNESS_MIN_SCORE: "0.7",
   CONFIDENCE_GROUNDEDNESS_MIN_SUPPORT_RATIO: "0.8",
-  GROUNDEDNESS_VALIDATOR_MODEL: "mistral",
+  GROUNDEDNESS_VALIDATOR_MODEL: "openai/gpt-oss-120b",
   GROUNDEDNESS_VALIDATOR_TIMEOUT_MS: "60000",
 
   // Confidence scoring weights
@@ -274,7 +274,7 @@ export const ENVIRONMENT_VARIABLES = {
  */
 export const PRODUCTION_CHECKLIST = [
   "✅ All config variables set in .env",
-  "✅ Ollama models loaded (mistral, nomic-embed-text)",
+  "✅ Groq API key configured and Ollama BGE-M3 model available",
   "✅ MongoDB indexes created for analytics",
   "✅ Confidence module exported in main app.ts",
   "✅ Analytics routes mounted on /api/analytics/confidence",
@@ -296,7 +296,7 @@ export const PERFORMANCE_TIPS = [
   "Cache embeddings for frequently asked questions",
   "Batch confidence calculations during off-peak hours",
   "Set MongoDB indexes on confidence analytics queries",
-  "Monitor Ollama memory usage during groundedness validation",
+  "Monitor Groq latency during groundedness validation",
   "Implement circuit breaker for remote reranker service",
   "Use query rewriting to improve retrieval quality",
   "Deduplicate chunks before reranking to reduce LLM calls",

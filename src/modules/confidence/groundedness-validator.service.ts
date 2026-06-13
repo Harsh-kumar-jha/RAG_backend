@@ -3,8 +3,8 @@
  * Detects hallucinations and validates answer grounding in context
  */
 
-import axios from "axios";
 import { logger, config } from "../../shared/config";
+import { providerService } from "../ai-providers";
 import {
   GroundednessValidationInput,
   GroundednessValidationResult,
@@ -33,7 +33,7 @@ export class GroundednessValidatorService {
     }
 
     try {
-      const result = await this.evaluateWithOllama(query, answer, chunks);
+      const result = await this.evaluateWithGroq(query, answer, chunks);
       return result;
     } catch (error) {
       logger.error("Error in groundedness validation:", error);
@@ -43,10 +43,10 @@ export class GroundednessValidatorService {
   }
 
   /**
-   * Use Ollama to validate groundedness
+   * Use Groq to validate groundedness
    * Leverages LLM reasoning for accurate hallucination detection
    */
-  private async evaluateWithOllama(
+  private async evaluateWithGroq(
     query: string,
     answer: string,
     chunks: Array<{ content: string; metadata: { documentId: string; chunkId: string } }>
@@ -63,20 +63,11 @@ export class GroundednessValidatorService {
     );
 
     try {
-      const response = await axios.post(
-        `${ config.ollama.baseUrl }/api/generate`,
-        {
-          model,
-          prompt: validationPrompt,
-          stream: false,
-          format: "json",
-        },
-        {
-          timeout: config.confidence.groundednessValidator.timeout,
-        }
+      const responseText = await providerService.generateJson(
+        model,
+        validationPrompt,
+        config.confidence.groundednessValidator.timeout
       );
-
-      const responseText = response.data.response || "{}";
 
       let result: any;
       try {
@@ -103,13 +94,13 @@ export class GroundednessValidatorService {
         reasoning: result.reasoning || "Groundedness evaluation completed",
       };
     } catch (error) {
-      logger.error("Ollama groundedness validation failed:", error);
+      logger.error("Groq groundedness validation failed:", error);
       throw error;
     }
   }
 
   /**
-   * Build groundedness validation prompt for Ollama
+   * Build groundedness validation prompt for Groq
    */
   private buildGroundednessPrompt(
     query: string,
