@@ -11,24 +11,24 @@ export class GroqQueryService {
   private readonly cacheTtlMs = Math.max(1, config.cache.ttlSeconds) * 1000;
 
   async complete(messages: GroqMessage[], model: string): Promise<string | null> {
-    if (!config.groq.enabled || !config.groq.apiKey) {
+    if (!config.optimizationLlm.enabled || !config.optimizationLlm.apiKey) {
       return null;
     }
 
-    const cacheKey = `groq:${ model }:${ Buffer.from(JSON.stringify(messages)).toString("base64") }`;
+    const cacheKey = `optimization-llm:${ model }:${ Buffer.from(JSON.stringify(messages)).toString("base64") }`;
     return cacheService.getOrSet(cacheKey, this.cacheTtlMs, async () => {
       try {
         const response = await axios.post(
-          `${ config.groq.baseUrl }/chat/completions`,
+          `${ config.optimizationLlm.baseUrl }/chat/completions`,
           {
             model,
             messages,
             temperature: 0.1,
           },
           {
-            timeout: config.groq.timeoutMs,
+            timeout: config.optimizationLlm.timeoutMs,
             headers: {
-              Authorization: `Bearer ${ config.groq.apiKey }`,
+              Authorization: `Bearer ${ config.optimizationLlm.apiKey }`,
               "Content-Type": "application/json",
             },
           }
@@ -37,7 +37,7 @@ export class GroqQueryService {
         const content = response.data?.choices?.[0]?.message?.content;
         return typeof content === "string" ? content.trim() : null;
       } catch (error) {
-        logger.warn(`Groq query processing skipped: ${ error instanceof Error ? error.message : String(error) }`);
+        logger.warn(`Optimization LLM query processing skipped: ${ error instanceof Error ? error.message : String(error) }`);
         return null;
       }
     });

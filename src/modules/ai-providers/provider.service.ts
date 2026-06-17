@@ -58,6 +58,13 @@ export class ProviderService {
     return config.groq.apiKey;
   }
 
+  private get optimizationApiKey(): string {
+    if (!config.optimizationLlm.apiKey) {
+      throw new Error("GROQ_API_KEY or OPTIMIZATION_LLM_API_KEY is required for optimization LLM tasks");
+    }
+    return config.optimizationLlm.apiKey;
+  }
+
   async *streamChat(
     model: string,
     messages: BaseMessage[],
@@ -110,6 +117,26 @@ export class ProviderService {
   }
 
   async generateJson(model: string, prompt: string, timeoutMs: number): Promise<string> {
+    const response = await axios.post(
+      `${ config.optimizationLlm.baseUrl }/chat/completions`,
+      {
+        model,
+        messages: [{ role: "user", content: prompt }],
+        temperature: 0.2,
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${ this.optimizationApiKey }`,
+          "Content-Type": "application/json",
+        },
+        timeout: timeoutMs,
+      }
+    );
+
+    return extractOpenAiText(response.data) || "{}";
+  }
+
+  async generateGroqJson(model: string, prompt: string, timeoutMs: number): Promise<string> {
     const response = await axios.post(
       `${ config.groq.baseUrl }/chat/completions`,
       {

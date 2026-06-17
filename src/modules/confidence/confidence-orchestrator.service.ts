@@ -67,7 +67,8 @@ export class ConfidenceOrchestratorService {
         weights: config.confidence.thresholds.final.weights,
       });
 
-      const finalConfidence = Math.max(confidenceResult.finalScore, ragasResult.finalScore);
+      // Use the calculated confidence directly (don't override with RAGAS)
+      const finalConfidence = confidenceResult.finalScore;
       const finalLabel = this.getConfidenceLabel(finalConfidence);
 
       // Step 6: Build enriched response
@@ -131,7 +132,35 @@ export class ConfidenceOrchestratorService {
     }
 
     const freshnessScore = chunks.reduce((sum, chunk) => sum + this.freshnessScore(chunk.documentDate || chunk.uploadedAt), 0) / chunks.length;
-    const trustScore = chunks.reduce((sum, chunk) => sum + ((chunk.trustScore ?? 0.8) * 100), 0) / chunks.length;
+    // Calculate trust based on document quality
+    const trustScore = chunks.reduce((sum, chunk) => {
+      let docTrust = 80; // Default medium trust
+
+      // Official government/regulatory documents = high trust
+      if (chunk.documentType?.toLowerCase().includes('regulation') ||
+        chunk.documentType?.toLowerCase().includes('official') ||
+        chunk.documentType?.toLowerCase().includes('government')) {
+        docTrust = 95;
+      }
+      // Published guidelines = high trust
+      else if (chunk.documentType?.toLowerCase().includes('guide') ||
+        chunk.documentType?.toLowerCase().includes('directive')) {
+        docTrust = 90;
+      }
+      // Internal documentation = medium-high trust
+      else if (chunk.documentType?.toLowerCase().includes('memo') ||
+        chunk.documentType?.toLowerCase().includes('internal')) {
+        docTrust = 85;
+      }
+      // External/user-submitted = lower trust
+      else if (chunk.documentType?.toLowerCase().includes('external') ||
+        chunk.documentType?.toLowerCase().includes('user')) {
+        docTrust = 60;
+      }
+
+      // Override with explicit trustScore if available
+      return sum + (chunk.trustScore !== undefined ? chunk.trustScore * 100 : docTrust);
+    }, 0) / chunks.length;
     const retrievalConsistency = Number(chunks[0]?.retrievalDiagnostics?.retrievalConsistency || 0);
 
     return {

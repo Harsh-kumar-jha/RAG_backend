@@ -15,7 +15,7 @@ export class HyDEService {
           content: query,
         },
       ],
-      config.groq.hydeModel
+      config.optimizationLlm.hydeModel
     );
 
     if (!content) return null;

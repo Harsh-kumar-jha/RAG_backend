@@ -35,54 +35,47 @@ export class ConfidenceScoreCalculatorService {
       logger.warn(`Confidence weights do not sum to 1.0: ${ weightSum }`);
     }
 
-    // Calculate weighted score
-    const finalScore =
+    // Calculate base weighted score from quality components
+    const baseScore =
       retrievalScore * weights.retrieval +
       rerankerScore * weights.reranker +
       groundednessScore * weights.groundedness;
 
-    const adjustedScore =
-      finalScore * 0.82 +
-      freshnessScore * 0.06 +
-      trustScore * 0.07 +
-      retrievalConsistency * 0.05;
+    // Apply trust, freshness, and consistency as secondary adjustments
+    // These are meta-signals about the context quality
+    const trustAdjustment = (trustScore - 50) * 0.005; // -0.25 to +0.25
+    const freshnessAdjustment = (freshnessScore - 50) * 0.003; // -0.15 to +0.15
+    const consistencyAdjustment = retrievalConsistency * 0.01; // 0 to +1.0
 
-    // Clamp to 0-100
-    const clampedScore = Math.min(100, Math.max(0, adjustedScore));
+    const finalScore = Math.min(
+      100,
+      Math.max(
+        0,
+        baseScore + trustAdjustment + freshnessAdjustment + consistencyAdjustment
+      )
+    );
 
     // Determine confidence label
-    const label = this.getConfidenceLabel(clampedScore);
+    const label = this.getConfidenceLabel(finalScore);
 
     logger.debug(
-      `Confidence calculation: ${ clampedScore.toFixed(1) } ` +
-      `(R=${ retrievalScore.toFixed(1) } * ${ weights.retrieval }, ` +
-      `Re=${ rerankerScore.toFixed(1) } * ${ weights.reranker }, ` +
-      `G=${ groundednessScore.toFixed(1) } * ${ weights.groundedness })`
+      `Confidence calculation: ${ finalScore.toFixed(1) } ` +
+      `(Base: R=${ retrievalScore.toFixed(1) }*${ weights.retrieval } + ` +
+      `Re=${ rerankerScore.toFixed(1) }*${ weights.reranker } + ` +
+      `G=${ groundednessScore.toFixed(1) }*${ weights.groundedness } = ${ baseScore.toFixed(1) }; ` +
+      `Adjustments: Trust=${ trustAdjustment.toFixed(2) } + Freshness=${ freshnessAdjustment.toFixed(2) } + Consistency=${ consistencyAdjustment.toFixed(2) })`
     );
 
     return {
-      finalScore: clampedScore,
+      finalScore,
       label,
       components: {
         retrieval: retrievalScore,
         reranker: rerankerScore,
         groundedness: groundednessScore,
-        freshness: freshnessScore,
-        trust: trustScore,
-        consistency: retrievalConsistency,
       },
       weights,
     };
-  }
-
-  /**
-   * Map confidence score to label
-   */
-  private getConfidenceLabel(score: number): ConfidenceLabel {
-    if (score >= 90) return "highly_confident";
-    if (score >= 75) return "confident";
-    if (score >= 50) return "partial_confidence";
-    return "low_confidence";
   }
 
   /**
@@ -109,10 +102,10 @@ export class ConfidenceScoreCalculatorService {
   adjustConfidenceForFactors(
     baseScore: number,
     factors: {
-      queryComplexity?: number; // 0-1, higher = more complex
+      queryComplexity?: number;  // 0-1, higher = more complex
       documentCoverage?: number; // 0-1, ratio of query topics covered
-      answerLength?: number; // 0-1, longer answers typically more complex
-      sourceConflict?: boolean; // If sources contradict
+      answerLength?: number;     // 0-1, longer answers typically more complex
+      sourceConflict?: boolean;  // If sources contradict
     }
   ): number {
     let adjustedScore = baseScore;
@@ -170,6 +163,16 @@ export class ConfidenceScoreCalculatorService {
     }
 
     return reasoning;
+  }
+
+  /**
+   * Map a numeric score to a ConfidenceLabel
+   */
+  private getConfidenceLabel(score: number): ConfidenceLabel {
+    if (score >= 80) return "highly_confident";
+    if (score >= 60) return "confident";
+    if (score >= 40) return "partial_confidence";
+    return "low_confidence";
   }
 }
 

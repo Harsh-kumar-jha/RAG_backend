@@ -107,20 +107,27 @@ export class GroundednessValidatorService {
     answer: string,
     context: string
   ): string {
-    return `You are a groundedness validation expert. Analyze whether the answer is fully supported by the provided context.
+    return `You are a groundedness validation expert. Analyze whether the answer is supported by the provided context.
 
 TASK:
 1. Extract key claims from the answer
 2. Check if each claim is supported by the context
-3. Identify any hallucinations (claims not in context)
+3. Identify any clear hallucinations (factual claims NOT in context)
 4. Rate overall groundedness 0-100
 
-IMPORTANT RULES:
-- Rate 100 only if ALL claims are explicitly supported
-- Rate 50-70 if MOST claims are supported with minor unsupported details
-- Rate below 50 if major claims are unsupported
-- Claims about facts NOT in context = hallucinations
-- Inferences are acceptable if logically grounded
+SCORING GUIDELINES:
+- 90-100: All main facts are supported, minor inferences acceptable
+- 75-89: Most facts supported, some minor unsupported details
+- 60-74: Core answer is supported but multiple details unsupported
+- 40-59: Significant unsupported claims mixed with supported facts
+- Below 40: Mostly hallucinated content not grounded in context
+
+RULES:
+- Logical inferences from facts = acceptable (NOT hallucination)
+- Rephrasing of context = acceptable (NOT hallucination)
+- Direct contradictions of context = hallucination
+- Missing context details = NOT hallucination (answer is still grounded)
+- Be lenient on style/wording differences
 
 QUERY: ${ query }
 

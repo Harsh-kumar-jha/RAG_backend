@@ -39,7 +39,7 @@ export class QueryRewriteService {
             `Return JSON with this schema: {"rewrittenQuery":"string","translatedQuery":"string|null","expandedTerms":["string"]}`,
         },
       ],
-      config.groq.queryModel
+      config.optimizationLlm.queryModel
     );
 
     if (!content) {

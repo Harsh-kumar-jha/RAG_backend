@@ -215,7 +215,7 @@ export class RagEvaluationService {
       .map((message) => textOfMessage(message))
       .filter(Boolean)
       .join("\n\n");
-    const responseText = await providerService.generateJson(
+    const responseText = await providerService.generateGroqJson(
       config.groq.chatModel,
       prompt,
       config.groq.timeoutMs * 4
@@ -483,7 +483,11 @@ JSON only:
 {"correctness": <number 0-1>, "reasoning": "short reason"}`;
 
     try {
-      const response = await providerService.generateJson(config.groq.queryModel, prompt, config.groq.timeoutMs);
+      const response = await providerService.generateJson(
+        config.optimizationLlm.queryModel,
+        prompt,
+        config.optimizationLlm.timeoutMs
+      );
       const parsed = JSON.parse(response.match(/\{[\s\S]*\}/)?.[0] || response);
       return clamp01(Number(parsed.correctness));
     } catch (error) {

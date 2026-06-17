@@ -134,7 +134,7 @@ export class RererankerService {
     const { query, chunks, topK } = input;
 
     try {
-      const model = config.confidence.reranker.model || config.groq.chatModel;
+      const model = config.confidence.reranker.model || config.optimizationLlm.rerankerModel;
 
       // Create a prompt for relevance scoring
       const chunksList = chunks

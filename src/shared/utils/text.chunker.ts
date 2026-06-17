@@ -10,6 +10,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { config } from "../config/config";
 import { logger } from "../config";
+import { extractTextWithPuterOcr } from "./puter-ocr.client";
 
 const execFileAsync = promisify(execFile);
 
@@ -107,6 +108,16 @@ export const extractTextFromFile = async (
   const ext = path.extname(filePath).toLowerCase();
 
   try {
+    const ocrDocuments = await extractTextWithPuterOcr(filePath, mimeType);
+    if (ocrDocuments?.length) {
+      logger.debug(`Puter OCR extracted ${ ocrDocuments.length } document(s) from ${ path.basename(filePath) }`);
+      return ocrDocuments;
+    }
+
+    if (config.ocr.enabled && !config.ocr.fallbackToLocalExtraction) {
+      throw new Error("OCR did not return text and OCR_FALLBACK_TO_LOCAL is disabled");
+    }
+
     if (ext === ".pdf" || mimeType === "application/pdf") {
       const loader = new PDFLoader(filePath, { splitPages: true });
       return await loader.load();

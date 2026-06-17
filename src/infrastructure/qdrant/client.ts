@@ -16,11 +16,16 @@ export class EnterpriseQdrantClient {
   private consecutiveFailures = 0;
   private circuitOpenedAt = 0;
 
+  constructor(
+    private readonly timeoutMs = config.qdrant.timeoutMs,
+    private readonly clientName = "default"
+  ) {}
+
   raw(): QdrantClient {
     if (!this.client) {
       const options: Record<string, unknown> = {
         url: config.qdrant.url,
-        timeout: config.qdrant.timeoutMs,
+        timeout: this.timeoutMs,
       };
 
       if (config.qdrant.apiKey) {
@@ -61,7 +66,7 @@ export class EnterpriseQdrantClient {
           5000
         );
         logger.warn(
-          `Qdrant ${ operation } failed on attempt ${ attempt }/${ maxAttempts }; retrying in ${ delayMs }ms: ${
+          `Qdrant ${ this.clientName } ${ operation } failed on attempt ${ attempt }/${ maxAttempts }; retrying in ${ delayMs }ms: ${
             error instanceof Error ? error.message : String(error)
           }`
         );
@@ -99,7 +104,7 @@ export class EnterpriseQdrantClient {
     qdrantMetricsService.recordOperation(operation, latencyMs);
 
     if (latencyMs >= config.qdrant.slowQueryThresholdMs) {
-      logger.warn(`Slow Qdrant ${ operation } completed in ${ latencyMs }ms`);
+      logger.warn(`Slow Qdrant ${ this.clientName } ${ operation } completed in ${ latencyMs }ms`);
     }
   }
 
@@ -108,9 +113,11 @@ export class EnterpriseQdrantClient {
     if (this.consecutiveFailures >= config.qdrant.circuitBreakerFailureThreshold && !this.circuitOpenedAt) {
       this.circuitOpenedAt = Date.now();
       qdrantMetricsService.setCircuitOpen(true);
-      logger.error("Qdrant circuit breaker opened after repeated failures");
+      logger.error(`Qdrant ${ this.clientName } circuit breaker opened after repeated failures`);
     }
   }
 }
 
-export const qdrantClientProvider = new EnterpriseQdrantClient();
+export const qdrantClientProvider = new EnterpriseQdrantClient(config.qdrant.timeoutMs, "default");
+export const qdrantSearchClientProvider = new EnterpriseQdrantClient(config.qdrant.searchTimeoutMs, "search");
+export const qdrantIndexingClientProvider = new EnterpriseQdrantClient(config.qdrant.indexingTimeoutMs, "indexing");

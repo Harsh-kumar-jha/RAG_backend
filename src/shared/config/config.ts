@@ -15,6 +15,8 @@ export const config = {
     collectionName: process.env.QDRANT_COLLECTION_NAME || "customs_documents",
     vectorSize: Number(process.env.QDRANT_VECTOR_SIZE) || 1024,
     timeoutMs: Number(process.env.QDRANT_TIMEOUT_MS) || 30000,
+    searchTimeoutMs: Number(process.env.QDRANT_SEARCH_TIMEOUT_MS) || 30000,
+    indexingTimeoutMs: Number(process.env.QDRANT_INDEXING_TIMEOUT_MS) || 120000,
     retries: Number(process.env.QDRANT_RETRIES) || 3,
     retryBaseDelayMs: Number(process.env.QDRANT_RETRY_BASE_DELAY_MS) || 250,
     circuitBreakerFailureThreshold: Number(process.env.QDRANT_CIRCUIT_BREAKER_FAILURE_THRESHOLD) || 5,
@@ -78,6 +80,17 @@ export const config = {
     enabled: process.env.GROQ_QUERY_PROCESSING_ENABLED !== "false",
   },
 
+  optimizationLlm: {
+    enabled: process.env.OPTIMIZATION_LLM_ENABLED !== "false",
+    apiKey: process.env.OPTIMIZATION_LLM_API_KEY || process.env.GROQ_API_KEY || "",
+    baseUrl: process.env.OPTIMIZATION_LLM_BASE_URL || process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
+    queryModel: process.env.OPTIMIZATION_QUERY_MODEL || process.env.GROQ_QUERY_MODEL || "llama-3.1-8b-instant",
+    hydeModel: process.env.OPTIMIZATION_HYDE_MODEL || process.env.GROQ_HYDE_MODEL || process.env.GROQ_QUERY_MODEL || "llama-3.1-8b-instant",
+    rerankerModel: process.env.OPTIMIZATION_RERANKER_MODEL || process.env.GROQ_RERANKER_MODEL || process.env.GROQ_QUERY_MODEL || "llama-3.1-8b-instant",
+    groundednessModel: process.env.OPTIMIZATION_GROUNDEDNESS_MODEL || process.env.GROQ_GROUNDEDNESS_MODEL || process.env.GROQ_QUERY_MODEL || "llama-3.1-8b-instant",
+    timeoutMs: Number(process.env.OPTIMIZATION_LLM_TIMEOUT_MS) || 20000,
+  },
+
   embeddings: {
     type: process.env.EMBEDDING_PROVIDER || "sentence_transformer",
     modelName: process.env.EMBEDDING_MODEL_NAME || "intfloat/e5-large-v2",
@@ -113,23 +126,32 @@ export const config = {
       final: {
         minConfidence: Number(process.env.CONFIDENCE_FINAL_MIN_SCORE) || 90,
         weights: {
-          retrieval: Number(process.env.CONFIDENCE_WEIGHT_RETRIEVAL) || 0.25,
-          reranker: Number(process.env.CONFIDENCE_WEIGHT_RERANKER) || 0.2,
-          groundedness: Number(process.env.CONFIDENCE_WEIGHT_GROUNDEDNESS) || 0.55,
+          retrieval: Number(process.env.CONFIDENCE_WEIGHT_RETRIEVAL) || 0.5,
+          reranker: Number(process.env.CONFIDENCE_WEIGHT_RERANKER) || 0.3,
+          groundedness: Number(process.env.CONFIDENCE_WEIGHT_GROUNDEDNESS) || 0.2,
         },
       },
     },
     reranker: {
       type: (process.env.RERANKER_TYPE as "heuristic" | "groq" | "remote") || "heuristic",
-      model: process.env.RERANKER_MODEL || process.env.GROQ_CHAT_MODEL || "openai/gpt-oss-120b",
+      model: process.env.RERANKER_MODEL || process.env.OPTIMIZATION_RERANKER_MODEL || process.env.GROQ_RERANKER_MODEL || "llama-3.1-8b-instant",
       endpoint: process.env.RERANKER_ENDPOINT,
       timeout: Number(process.env.RERANKER_TIMEOUT_MS) || 30000,
       retries: Number(process.env.RERANKER_RETRIES) || 2,
     },
     groundednessValidator: {
-      model: process.env.GROUNDEDNESS_VALIDATOR_MODEL || process.env.GROQ_CHAT_MODEL || "openai/gpt-oss-120b",
+      model: process.env.GROUNDEDNESS_VALIDATOR_MODEL || process.env.OPTIMIZATION_GROUNDEDNESS_MODEL || process.env.GROQ_GROUNDEDNESS_MODEL || "llama-3.1-8b-instant",
       timeout: Number(process.env.GROUNDEDNESS_VALIDATOR_TIMEOUT_MS) || 60000,
     },
+  },
+
+  ocr: {
+    enabled: process.env.OCR_ENABLED !== "false",
+    provider: process.env.OCR_PROVIDER || "puter",
+    puterJsUrl: process.env.PUTER_JS_URL || "https://js.puter.com/v2/",
+    puterEndpoint: process.env.PUTER_OCR_ENDPOINT || "",
+    timeoutMs: Number(process.env.OCR_TIMEOUT_MS) || 120000,
+    fallbackToLocalExtraction: process.env.OCR_FALLBACK_TO_LOCAL !== "false",
   },
 
   evaluation: {
@@ -139,9 +161,45 @@ export const config = {
 
   indexing: {
     resumeOnStartup: process.env.INDEX_RESUME_ON_STARTUP === "true",
+    concurrency: Number(process.env.INDEXING_JOB_CONCURRENCY) || 1,
+    completedJobTtlMs: Number(process.env.INDEXING_JOB_TTL_MS) || 3600000,
   },
 
   cors: {
     origin: process.env.CORS_ORIGIN || "http://localhost:3000",
+  },
+
+  agents: {
+    enabled: process.env.AGENTS_ENABLED === "true",
+    queryAgent: {
+      enabled: process.env.QUERY_AGENT_ENABLED === "true",
+      complexityThreshold: Number(process.env.QUERY_AGENT_COMPLEXITY_THRESHOLD) || 0.6,
+    },
+    retrievalAgent: {
+      enabled: process.env.RETRIEVAL_AGENT_ENABLED === "true",
+      expandContextOnLowConfidence: process.env.RETRIEVAL_AGENT_EXPAND_CONTEXT === "true",
+      multiHopMaxDepth: Number(process.env.RETRIEVAL_AGENT_MULTIHOP_MAX_DEPTH) || 2,
+    },
+    validationAgent: {
+      enabled: process.env.VALIDATION_AGENT_ENABLED === "true",
+      qualityThreshold: Number(process.env.VALIDATION_AGENT_QUALITY_THRESHOLD) || 0.6,
+      removeInvalidChunks: process.env.VALIDATION_AGENT_REMOVE_INVALID === "true",
+    },
+    reflectionAgent: {
+      enabled: process.env.REFLECTION_AGENT_ENABLED === "true",
+      retryOnLowQuality: process.env.REFLECTION_AGENT_RETRY === "true",
+      maxRetries: Number(process.env.REFLECTION_AGENT_MAX_RETRIES) || 1,
+    },
+    gapAgent: {
+      enabled: process.env.GAP_AGENT_ENABLED === "true",
+      confidenceThreshold: Number(process.env.GAP_AGENT_CONFIDENCE_THRESHOLD) || 0.6,
+      maxRetries: Number(process.env.GAP_AGENT_MAX_RETRIES) || 2,
+      expandContextSize: Number(process.env.GAP_AGENT_EXPAND_CONTEXT_SIZE) || 1,
+    },
+    verificationAgent: {
+      enabled: process.env.VERIFICATION_AGENT_ENABLED === "true",
+      supportRatioThreshold: Number(process.env.VERIFICATION_AGENT_SUPPORT_RATIO) || 0.7,
+      removeSupportedSentencesOnly: process.env.VERIFICATION_AGENT_REMOVE_UNSUPPORTED === "true",
+    },
   },
 };
